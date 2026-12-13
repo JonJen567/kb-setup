@@ -1,0 +1,71 @@
+//! Small things used all over.
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Milliseconds since 1970.
+pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
+pub fn sleep(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
+/// Locks, also after another thread failed while holding the lock.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+pub fn spawn(work: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new().stack_size(512 * 1024).spawn(work).expect("no more threads")
+}
+pub fn text(e: impl std::fmt::Display) -> String { e.to_string() }
+
+const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub fn base64(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for part in data.chunks(3) {
+        let n = part.iter().fold(0u32, |n, b| n << 8 | *b as u32) << (8 * (3 - part.len()));
+        for i in 0..4 { out.push(if i <= part.len() { DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' }); }
+    }
+    out
+}
+/// The kind for web addresses: other signs, and no filling at the end.
+pub fn base64url(data: &[u8]) -> String { base64(data).replace('+', "-").replace('/', "_").replace('=', "") }
+pub fn from_base64(text: &str) -> Vec<u8> {
+    let (mut out, mut n, mut bits) = (Vec::new(), 0u32, 0);
+    for b in text.bytes() {
+        let Some(v) = DIGITS.iter().position(|d| *d == b) else { continue };
+        n = n << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 { bits -= 8; out.push((n >> bits) as u8); n &= (1 << bits) - 1; }
+    }
+    out
+}
+
+/// Percent-encodes everything but letters, digits and - _ . ~
+pub fn escape(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+pub fn unescape(text: &str) -> String {
+    let b = text.as_bytes();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        let hex = if b[i] == b'%' { text.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) } else { None };
+        match hex { Some(v) => { out.push(v); i += 3; } None => { out.push(if b[i] == b'+' { b' ' } else { b[i] }); i += 1; } }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+pub fn form(pairs: &[(&str, &str)]) -> String { pairs.iter().map(|(k, v)| format!("{k}={}", escape(v))).collect::<Vec<_>>().join("&") }
+
+pub type Res<T> = Result<T, String>;
+pub fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain([0]).collect() }
+/// Order for lists people read, by the rules of the language Windows is set to.
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    use windows::{core::PCWSTR, Win32::Globalization::lstrcmpiW};
+    let (a, b) = (wide(a), wide(b));
+    unsafe { lstrcmpiW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr())) }.cmp(&0)
+}
+/// The file name of a Windows path, and the same without its ending.
+pub fn file_name(path: &str) -> &str { path.rsplit('\\').next().unwrap_or(path) }
+pub fn stem(path: &str) -> &str { let n = file_name(path); n.rsplit_once('.').map_or(n, |(s, _)| s) }
+pub fn is_ipv4(ip: &str) -> bool { ip.parse::<std::net::Ipv4Addr>().is_ok() }
+/// An address in a home network, or this PC. Others are never asked for devices.
+pub fn is_home_ip(ip: &str) -> bool { ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_private() || a.is_link_local() || a.is_loopback()) }
+pub fn random(size: usize) -> Vec<u8> {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut out = vec![0; size];
+    assert!(unsafe { BCryptGenRandom(None, &mut out, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok(), "Windows gave no random numbers");
+    out
+}

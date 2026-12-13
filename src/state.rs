@@ -1,0 +1,179 @@
+//! The room's settings: what is valid, how changes apply, and what a scene does.
+use crate::color::{look, EFFECTS};
+use serde_json::{json, Map, Value};
+
+pub const LOOK: [&str; 5] = ["color", "brightness", "effect", "speed", "palette"];
+
+pub fn defaults() -> Value {
+    json!({ "power": true, "color": "#ff7a2f", "brightness": 80, "effect": "static", "speed": 40, "palette": ["#ff5a1f", "#ff2d6b", "#8a2bff"],
+        "scene": null, "devices": {}, "hue": {}, "groups": [], "scenes": [], "schedule": [], "away": 0, "keys": true })
+}
+
+/// Ready-made scenes, from the file the page uses too. Saved scenes have the same shape plus `devices` and `hue`,
+/// the lights that had settings of their own.
+pub fn built_in() -> Vec<Value> {
+    include_str!("../public/scenes.js").lines().filter_map(|line| {
+        let args = line.trim().strip_prefix("scene('")?.strip_suffix("),")?;
+        let v: Vec<Value> = serde_json::from_str(&format!("[\"{}]", args.replace('\'', "\""))).expect("scenes.js");
+        Some(json!({ "id": v[0], "name": v[1], "look": { "effect": v[2], "brightness": v[3], "speed": v[4], "palette": v[5], "color": v[5][0] } }))
+    }).collect()
+}
+
+pub fn is_id(v: &Value) -> bool { v.as_str().is_some_and(is_id_text) }
+pub fn is_id_text(s: &str) -> bool {
+    (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && s != "__proto__"
+}
+fn is_hex(v: &Value) -> bool { v.as_str().is_some_and(|s| s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())) }
+fn is_name(v: &Value) -> bool { v.as_str().is_some_and(|s| !s.trim().is_empty() && s.encode_utf16().count() <= 40) }
+pub fn is_whole(v: &Value, min: i64, max: i64) -> bool { whole(v).is_some_and(|n| (min..=max).contains(&n)) }
+/// A whole number, also when written as 5.0.
+pub fn whole(v: &Value) -> Option<i64> { v.as_i64().or_else(|| v.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 1e15).map(|f| f as i64)) }
+fn list_of(v: &Value, min: usize, max: usize, valid: impl Fn(&Value) -> bool) -> bool {
+    v.as_array().is_some_and(|a| (min..=max).contains(&a.len()) && a.iter().all(valid))
+}
+
+type Rule = fn(&str, &Value) -> Option<bool>; // None: no such setting
+
+fn look_rule(key: &str, v: &Value) -> Option<bool> {
+    Some(match key {
+        "color" => is_hex(v),
+        "brightness" | "speed" => is_whole(v, 1, 100),
+        "effect" => v.as_str().is_some_and(|s| EFFECTS.contains(&s)),
+        "palette" => list_of(v, 2, 6, is_hex),
+        _ => return None,
+    })
+}
+fn room_rule(key: &str, v: &Value) -> Option<bool> {
+    match key { "power" | "keys" => Some(v.is_boolean()), "away" => Some(is_whole(v, 0, 240)), _ => look_rule(key, v) }
+}
+fn light_rule(key: &str, v: &Value) -> Option<bool> {
+    match key { "on" | "included" => Some(v.is_boolean()), _ => look_rule(key, v).map(|ok| ok || v.is_null()) }
+}
+fn is_light_map(v: &Value) -> bool {
+    v.as_object().is_some_and(|m| m.iter().all(|(id, own)| is_id_text(id) && own.as_object().is_some_and(|o| o.iter().all(|(k, v)| light_rule(k, v) == Some(true)))))
+}
+fn group_rule(key: &str, v: &Value) -> Option<bool> {
+    let is_light = |r: &Value| r.as_str().and_then(|s| s.split_once('/')).is_some_and(|(kind, id)| ["devices", "hue"].contains(&kind) && is_id_text(id));
+    Some(match key { "id" => is_id(v), "name" => is_name(v), "lights" => list_of(v, 0, 100, is_light), _ => return None })
+}
+fn scene_rule(key: &str, v: &Value) -> Option<bool> {
+    Some(match key {
+        "id" => is_id(v),
+        "name" => is_name(v),
+        "look" => LOOK.iter().all(|k| look_rule(k, &v[*k]) == Some(true)),
+        "devices" | "hue" => is_light_map(v),
+        _ => return None,
+    })
+}
+fn schedule_rule(key: &str, v: &Value) -> Option<bool> {
+    let is_time = |s: &str| {
+        let b = s.as_bytes();
+        b.len() == 5 && b[2] == b':' && [0, 1, 3, 4].iter().all(|&i| b[i].is_ascii_digit()) && &s[..2] < "24" && &s[3..] < "60"
+    };
+    Some(match key {
+        "id" | "action" => is_id(v), // action: 'off', 'on' or a scene id
+        "enabled" => v.is_boolean(),
+        "time" => v.as_str().is_some_and(is_time),
+        "days" => list_of(v, 1, 7, |d| is_whole(d, 0, 6)),
+        "fade" => is_whole(v, 0, 60), // minutes
+        _ => return None,
+    })
+}
+const LISTS: [(&str, Rule, &[&str]); 3] = [
+    ("groups", group_rule, &["id", "name", "lights"]),
+    ("scenes", scene_rule, &["id", "name", "look", "devices", "hue"]),
+    ("schedule", schedule_rule, &["id", "enabled", "time", "days", "action", "fade"]),
+];
+
+/// The settings in `source` that exist. An invalid one is an error.
+fn pick(source: &Value, rule: Rule) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for (key, v) in source.as_object().into_iter().flatten() {
+        match rule(key, v) {
+            None => {}
+            Some(true) => { out.insert(key.clone(), v.clone()); }
+            Some(false) => return Err(format!("Invalid value for {key}")),
+        }
+    }
+    Ok(out)
+}
+
+/// Returns a new state with the patch applied, or an error when it is malformed.
+pub fn apply_patch(state: &Value, patch: &Value) -> Result<Value, String> {
+    let mut next = state.clone();
+    for (k, v) in pick(patch, room_rule)? { next[k] = v; }
+    for kind in ["devices", "hue"] {
+        let changes = &patch[kind];
+        if !changes.is_null() && !changes.is_object() { return Err(format!("Invalid {kind}")); }
+        for (id, change) in changes.as_object().into_iter().flatten() {
+            if !is_id_text(id) { return Err("Invalid light id".into()); }
+            let clean = pick(change, light_rule)?;
+            if !next[kind][id].is_object() { next[kind][id] = json!({}); }
+            for (k, v) in clean { next[kind][id][k] = v; }
+        }
+    }
+    for (list, rule, keys) in LISTS {
+        let Some(items) = patch.get(list) else { continue };
+        let Some(items) = items.as_array().filter(|a| a.len() <= 50) else { return Err(format!("Invalid {list}")) };
+        let mut clean = Vec::new();
+        for item in items {
+            let one = pick(item, rule)?;
+            if !keys.iter().all(|k| one.contains_key(*k)) { return Err(format!("Something is missing in {list}")); }
+            clean.push(Value::Object(one));
+        }
+        next[list] = clean.into();
+    }
+    if LOOK.iter().chain(&["devices", "hue"]).any(|k| patch.get(*k).is_some()) { next["scene"] = Value::Null; } // the look no longer matches the scene
+    Ok(next)
+}
+
+pub fn all_scenes(state: &Value) -> Vec<Value> {
+    let mut all = built_in();
+    all.extend(state["scenes"].as_array().into_iter().flatten().cloned());
+    all
+}
+
+/// Shows a scene: every light drops its own settings, then takes those the scene saved.
+/// Which Hue lamps the app controls is not part of a scene and stays as it is.
+pub fn apply_scene(state: &Value, id: &str) -> Result<Value, String> {
+    let scene = all_scenes(state).into_iter().find(|s| s["id"] == id).ok_or("That scene no longer exists")?;
+    let mut next = state.clone();
+    for key in LOOK { next[key] = scene["look"][key].clone(); }
+    next["power"] = true.into();
+    next["scene"] = id.into();
+    for kind in ["devices", "hue"] {
+        let mut lights = Map::new();
+        let ids = [&state[kind], &scene[kind]].into_iter().filter_map(Value::as_object).flat_map(|m| m.keys());
+        for light in ids {
+            if lights.contains_key(light) { continue; }
+            let mut own = json!({ "color": null, "brightness": null, "effect": null, "speed": null, "palette": null, "on": true });
+            for (k, v) in scene[kind][light].as_object().into_iter().flatten() { own[k] = v.clone(); }
+            own["included"] = (state[kind][light]["included"] == true).into();
+            lights.insert(light.clone(), own);
+        }
+        next[kind] = lights.into();
+    }
+    Ok(next)
+}
+
+/// What has to be watched on the PC for the lights to show this state.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub struct Needs { pub screen: bool, pub quick: bool, pub audio: bool, pub idle: bool, pub keys: bool, pub programs: bool }
+
+pub fn live_needs(state: &Value, device_ids: &[String]) -> Needs {
+    let mut used = Vec::new();
+    if state["power"] == true {
+        for id in device_ids { let own = &state["devices"][id]; if own["on"] != false { used.push(look(state, own).effect); } }
+        for own in state["hue"].as_object().into_iter().flat_map(|m| m.values()) {
+            if own["included"] == true && own["on"] != false { used.push(look(state, own).effect); }
+        }
+    }
+    let has = |e: &str| used.iter().any(|u| u == e);
+    Needs { screen: has("screen") || has("movie"), quick: has("screen"), audio: has("music"), idle: state["away"].as_f64().unwrap_or(0.0) > 0.0, keys: state["keys"] == true, programs: false }
+}
+
+/// Schedule entries due at this minute. `time` is "07:00", `day` 0 is Sunday.
+pub fn due_now(state: &Value, time: &str, day: i64) -> Vec<Value> {
+    state["schedule"].as_array().into_iter().flatten()
+        .filter(|s| s["enabled"] == true && s["time"] == time && s["days"].as_array().is_some_and(|d| d.iter().any(|x| whole(x) == Some(day)))).cloned().collect()
+}

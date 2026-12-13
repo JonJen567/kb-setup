@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="15 12 406 90" role="img" aria-label="KB.Setup">
+  <defs>
+    <linearGradient id="up" x1="46" y1="50" x2="78" y2="18" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffd9a0"/><stop offset=".45" stop-color="#ff7a2f"/><stop offset="1" stop-color="#ff2d6b"/></linearGradient>
+    <linearGradient id="down" x1="46" y1="50" x2="78" y2="82" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ffd9a0"/><stop offset=".4" stop-color="#00b7ff"/><stop offset="1" stop-color="#5a3bff"/></linearGradient>
+  </defs>
+  <rect x="21" y="18" width="11.5" height="64" rx="5.75" fill="#24211c"/>
+  <path d="M45 47.5L61 21.2Q63 18 66.8 18H80Q86 18 82.2 22.7L51.5 52z" fill="url(#up)"/>
+  <path d="M45 52.5L61 78.8Q63 82 66.8 82H80Q86 82 82.2 77.3L51.5 48z" fill="url(#down)"/>
+  <circle cx="47" cy="50" r="7.5" fill="#ffb34d"/><g fill="none" stroke="#24211c" stroke-width="11.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M107.5 23.8V76.2H127A13.5 13.5 0 0 0 127 49.2H107.5M127 49.2H124A12.7 12.7 0 0 0 124 23.8H107.5"/>
+    <path d="M217.9 34.1C214.4 27 208.6 23.8 201.6 23.8C192.2 23.8 186.3 29 186.3 36.8C186.3 55.5 220.3 44.5 220.3 62.6C220.3 71.5 213.3 76.2 202.7 76.2C194.5 76.2 188.1 72.8 184 65.1"/>
+    <path d="M238 57.5H269.5A16.3 17.75 0 1 0 264.5 70.5"/>
+    <path transform="translate(5 0)" d="M289 28V65Q289 76 299 76H302M280.5 41.5H302"/>
+    <path transform="translate(9 0)" d="M317.5 41.5V61Q317.5 76 331.5 76Q346 76 346 61V41.5V76"/>
+    <path transform="translate(13 0)" d="M364 41.5V91M364 58.25A16 17.75 0 1 1 396 58.25A16 17.75 0 1 1 364 58.25"/>
+  </g>
+  <circle cx="160" cy="74.5" r="8.5" fill="#ff7a2f"/>
+</svg>

@@ -1,0 +1,13 @@
+/target
+/release
+/build
+# Never publish these: your settings with the keys to your devices, and the key that signs updates.
+update-key.private
+config.json
+config.json.tmp
+room-lights.log
+/window
+/openrgb
+/update
+*.lnk
+.cargo/

@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "KB.Setup for YouTube",
+  "version": "1.0",
+  "description": "Lets KB.Setup on this PC move the volume slider in YouTube’s player. It reads nothing else.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlNknL0cLIVjOKENytRtuJyS9tZHAgao2d4KvQ86mqTUfjWmtugCq0zzNJ5cbIi3pHPZBTNzzDsR8zFJA8NCXleQeZIvShv42EIncpCT/ob+qlq6Gmrvn/uIzuQKNMhISxWncmy6TMyVPi7t29XlSYCmMGadd2C8SicFWToavG8Na1hVOT5SgncIl0JjenOWZNHuwvTCsZKciy1s92+GZZi+CyRA5JJcnq7d6rtftEVrzEsuBz8DME7nJ5GrUvBkPJP635SfxVBuiH9RK1HWew7Qg3Xffz0BkvZ/VNnJH4zt3twVPuh2q2wIJ4FCs+UmWzeyRrDdzwbni4TG++zG/aQIDAQAB",
+  "minimum_chrome_version": "116",
+  "icons": {
+    "128": "icon.png"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "host_permissions": [
+    "http://127.0.0.1:7817/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*"
+      ],
+      "js": [
+        "player.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.youtube.com/*"
+      ],
+      "js": [
+        "bridge.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

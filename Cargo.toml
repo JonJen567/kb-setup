@@ -1,0 +1,25 @@
+[package]
+name = "kbsetup"
+version = "3.0.0"
+edition = "2021"
+description = "Lights, air, sound and game modes for your own desk and room"
+license = "MIT"
+
+[[bin]]
+name = "KB_Setup"
+path = "src/main.rs"
+
+[dependencies]
+hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
+native-tls = "0.2.18"
+regex-lite = "0.1.9"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.11.3"
+windows-core = "0.101.0" # what windows::core::implement writes refers to it by this name
+windows = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_UI_Shell", "Win32_UI_Shell_PropertiesSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_Devices_FunctionDiscovery", "Win32_Devices_Properties", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_HumanInterfaceDevice", "Win32_System_Power", "Win32_System_Com_Urlmon", "Win32_UI_Controls", "Media_Control", "Foundation", "Foundation_Collections"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

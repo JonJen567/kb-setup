@@ -1,0 +1,58 @@
+# KB.Setup
+
+Lights, air, sound and game modes for your desk and room, in one small Windows program. It shows only what you have.
+
+![The Lights page](docs/lights.png)
+
+## What it does
+
+- **Lights**: one look for everything, or a colour for each light. Scenes, groups, a schedule, and effects that follow music, your screen or a film.
+- **Air**: air conditioners, fans, humidifiers and smart plugs, each with the controls it really has.
+- **Storage**: finds games you no longer play, what uninstalled games left behind, old downloads and large files nobody has opened for a long time, and says which can go. Files go to the Recycle Bin, games are uninstalled by their shop or Windows, and nothing happens until you choose it.
+- **Sound**: the volume of every program, and which speakers play.
+- **Games**: switches lights and volumes when a game starts and puts them back afterwards.
+- **Mouse**: DPI for Logitech mice.
+- **Yours**: 22 themes, accent colours, text size, a menu on any side, and cards you can drag to another place or page, or hide. *My page* is empty until you put cards on it.
+
+![The Air page in the Ocean theme](docs/air.png)
+
+## What it works with
+
+| | Directly | Tried on real devices |
+|---|---|---|
+| Keyboards and mice | Logitech with HID++ (per-key or logo lighting) | G815, G Pro Wireless |
+| Mousepads | Razer Goliathus Chroma and Extended | Extended |
+| Controllers | DualSense, DualSense Edge, DualShock 4 | DualSense |
+| Lamps | Philips Hue, WLED, Govee, Nanoleaf, LIFX | Philips Hue |
+| Air conditioners | Daikin, Gree and the brands that use its module | none yet |
+| Fans and plugs | Blauberg and Vents fans, Shelly, Tasmota | Blauberg |
+| Nearly anything else | through [Home Assistant](https://www.home-assistant.io) | not yet |
+| Other PC lights | through [OpenRGB](https://openrgb.org): Corsair, ASUS, MSI, Gigabyte, SteelSeries, HyperX and more | yes |
+
+Everything in the last column marked as not tried was written from the makers' or the community's descriptions and tested against stand-ins. Reports are welcome.
+
+## Install
+
+1. Download `KB.Setup.zip` from the [newest release](../../releases/latest), right-click it and choose Extract All.
+2. Open `Install.cmd`. Windows may say it does not know the program, as it is not signed by a company. Choose More info, then Run anyway, if you trust it.
+
+It needs 64-bit Windows 11 and no administrator rights. Windows 10 may work, but was not tried. New versions show up at the top of the window, with a button that installs them. Remove it under Settings > Apps.
+
+If iCUE, Synapse, G HUB or Armoury Crate also controls the lights, close it. Two programs at once fight over them.
+
+## Privacy
+
+There is no account and nothing about you is collected. It talks to your own PC and your own network. It reaches the internet only to look for new versions on GitHub, for Spotify if you connect it, and for OpenRGB if you ask for it. Settings and keys stay in `config.json` beside the program. Its page answers only this PC.
+
+## Build
+
+```
+cargo test
+cargo build --release
+```
+
+`tools\release.ps1` makes the zip and signs the information about it. Copies only accept updates signed with the key whose public half is `update-key.public`, so for a version of your own, delete that file: a new pair is made the next time. Put the address of your releases in `update-url.txt`.
+
+It runs as a service at `http://127.0.0.1:7817` that uses about 20 MB, and the window is drawn with WebView2 only while it is open. [KB.Home](https://github.com/JonJen567/kb-home) uses the same service when both are installed.
+
+Not connected with or endorsed by any of the companies named here.
