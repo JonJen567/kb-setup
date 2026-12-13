@@ -7,7 +7,7 @@ const STORE_GROUPS = {
   temp: ['Temporary files', 'What programs left behind and has not been used for a week.'],
 };
 const STORE_NOTES = { installer: 'Installer', unpacked: 'Already unpacked', folder: 'Folder', never: 'Never played', workshop: '' };
-const STORE_BUSY = { looking: 'Looking…', moving: 'Moving to the Recycle Bin…', emptying: 'Emptying the Recycle Bin…' };
+const STORE_BUSY = { looking: 'Looking… This takes a few seconds.', moving: 'Moving to the Recycle Bin…', emptying: 'Emptying the Recycle Bin…' };
 const FIRST = 6; // lines shown of those that are not suggested, before "Show more"
 
 let store = null;         // what KB.Setup found
