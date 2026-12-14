@@ -11,23 +11,25 @@ Lights, air, sound and game modes for your desk and room, in one small Windows p
 - **Storage**: finds games you no longer play, what uninstalled games left behind, old downloads and large files nobody has opened for a long time, and says which can go. Files go to the Recycle Bin, games are uninstalled by their shop or Windows, and nothing happens until you choose it.
 - **Sound**: the volume of every program, and which speakers play.
 - **Games**: switches lights and volumes when a game starts and puts them back afterwards.
-- **Mouse**: DPI for Logitech mice.
+- **Mouse**: DPI, for Logitech mice only so far.
 - **Yours**: a picture of your own desk, with a tower, small PC or laptop, 24 themes, accent colours, text size, a menu on any side, and cards you can drag to another place or page, or hide. *My page* is empty until you put cards on it.
 
 ![The Air page in the Ocean theme](docs/air.png)
 
 ## What it works with
 
-| | Directly | Tried on real devices |
+**Your keyboard, mouse, mousepad or headset is another brand?** Its lights are reached through the free program [OpenRGB](https://openrgb.org), if OpenRGB knows the model. KB.Setup can fetch and start it for you, on the Setup page.
+
+| | Works with | Tried on real devices |
 |---|---|---|
-| Keyboards and mice | Logitech with HID++ (per-key or logo lighting) | yes |
+| Keyboards and mice | Logitech with HID++ (per-key or logo lighting), and DPI for the mice | yes |
 | Mousepads | Razer Goliathus Chroma and Extended | yes |
 | Controllers | DualSense, DualSense Edge, DualShock 4 | DualSense only |
 | Lamps | Philips Hue, WLED, Govee, Nanoleaf, LIFX | Philips Hue only |
 | Air conditioners | Daikin, Gree and the brands that use its module | not yet |
 | Fans and plugs | Blauberg and Vents fans, Shelly, Tasmota | Blauberg only |
 | Nearly anything else | through [Home Assistant](https://www.home-assistant.io) | not yet |
-| Other PC lights | through [OpenRGB](https://openrgb.org): Corsair, ASUS, MSI, Gigabyte, SteelSeries, HyperX and more | yes, but not a controller with several fans |
+| Keyboards, mice, mousepads, headsets, fans, strips, memory, graphics cards and motherboards of other brands | lights through [OpenRGB](https://openrgb.org): Razer, Corsair, ASUS, MSI, Gigabyte, SteelSeries, HyperX and more | a Logitech keyboard only |
 
 Everything in the last column marked as not tried was written from the makers' or the community's descriptions and tested against stand-ins. Reports are welcome.
 
@@ -45,6 +47,10 @@ If iCUE, Synapse, G HUB or Armoury Crate also controls the lights, close it. Two
 ## Privacy
 
 There is no account and nothing about you is collected. It talks to your own PC and your own network. It reaches the internet only to look for new versions on GitHub, for Spotify if you connect it, and for OpenRGB if you ask for it. Settings and keys stay in `config.json` beside the program. Its page answers only this PC.
+
+## How it is made
+
+The program itself is written in Rust. Its window is a web page, so that part is HTML, CSS and JavaScript, without any framework. The scripts that install, remove and package it are PowerShell.
 
 ## Build
 
