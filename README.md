@@ -48,10 +48,6 @@ If iCUE, Synapse, G HUB or Armoury Crate also controls the lights, close it. Two
 
 There is no account and nothing about you is collected. It talks to your own PC and your own network. It reaches the internet only to look for new versions on GitHub, for Spotify if you connect it, and for OpenRGB if you ask for it. Settings and keys stay in `config.json` beside the program. Its page answers only this PC.
 
-## How it is made
-
-The program itself is written in Rust. Its window is a web page, so that part is HTML, CSS and JavaScript, without any framework. The scripts that install, remove and package it are PowerShell.
-
 ## Build
 
 ```
