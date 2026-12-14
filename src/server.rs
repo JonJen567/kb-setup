@@ -26,6 +26,7 @@ fn page(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/scenes.js" => (file!("public/scenes.js"), JS),
         "/scene.js" => (file!("public/scene.js"), JS),
         "/look.js" => (file!("public/look.js"), JS),
+        "/map.js" => (file!("public/map.js"), JS),
         "/storage.js" => (file!("public/storage.js"), JS),
         "/app.js" => (file!("public/app.js"), JS),
         _ => return None,
@@ -138,7 +139,7 @@ fn look_up(path: &str) -> Option<Value> {
         "/api/storage" => a.storage.read(),
         "/api/home" => crate::app::home_things().unwrap_or_else(|e| json!({ "error": e })),
         "/api/sound/icons" => json!(*lock(&a.media.sound.icons)),
-        "/api/live" => { let l = a.live.readings(); json!({ "screen": l.screen, "movie": l.movie, "level": l.level }) }
+        "/api/live" => { let l = a.live.readings(); json!({ "screen": l.screen, "movie": l.movie, "level": l.level, "calm": a.live.calm_readings().level }) }
         _ => return None,
     })
 }
@@ -151,6 +152,7 @@ fn act(path: &str, body: &Value) -> Option<Res<Option<Value>>> {
     Some(match path {
         "/api/state" => done(change(body)),
         "/api/scene" => done(show_scene(&words("id"))),
+        "/api/blink" => { let light = words("light"); if state::is_light(&light) { a.engine.blink(&light); Ok(Some(json!({}))) } else { Err("Invalid light".into()) } }
         "/api/search" => Ok(Some(json!(search::run()))),
         "/api/add" => done(crate::app::add(&words("brand"), &words("ip"))),
         "/api/remove" => done(crate::app::remove(&words("id"))),
@@ -160,7 +162,10 @@ fn act(path: &str, body: &Value) -> Option<Res<Option<Value>>> {
         "/api/air" => a.air.set(&words("id"), &body["set"]).map(|()| Some(a.air.read())),
         "/api/picture" => { *lock(&a.picture) = picture_of(body); save(); Ok(None) }
         "/api/view" => { let view = view_of(body); crate::window::tint(a.port, theme(&view)); *lock(&a.view) = view; save(); Ok(None) }
-        "/api/openrgb" => done(a.rgb_program.want(&words("do"))),
+        "/api/openrgb" => match words("do").as_str() {
+            how @ ("together" | "apart") => { a.openrgb.keep_together(how == "together"); save(); Ok(None) }
+            wish => done(a.rgb_program.want(wish)),
+        },
         "/api/games" => done(a.games.change(body).map(|()| a.watch_live())),
         "/api/games/start" => done(a.games.start(&words("mode"))),
         "/api/games/stop" => { a.games.stop(); Ok(None) }
@@ -187,10 +192,14 @@ fn act(path: &str, body: &Value) -> Option<Res<Option<Value>>> {
     })
 }
 
-/// The parts of the picture that are drawn or left out whatever is found.
-fn picture_of(wish: &Value) -> Value {
+/// The parts of the picture that are drawn or left out whatever is found, and how they look.
+pub fn picture_of(wish: &Value) -> Value {
     const PARTS: [&str; 9] = ["screens", "keyboard", "mouse", "mousepad", "tower", "controller", "headset", "speakers", "microphone"];
-    PARTS.iter().filter(|p| wish[**p].is_boolean()).map(|p| (p.to_string(), wish[*p].clone())).collect::<serde_json::Map<_, _>>().into()
+    const LOOKS: [(&str, &[&str]); 6] = [("pc", &["fans", "plain", "small", "laptop"]), ("keys", &["compact", "small"]), ("pad", &["ps5", "ps4", "xbox"]), ("gear", &["white"]),
+        ("desk", &["walnut", "oak", "white"]), ("wall", &["blue", "warm", "grey"])];
+    let parts = PARTS.iter().copied().filter(|p| wish[*p].is_boolean());
+    let looks = LOOKS.iter().filter(|(key, ways)| wish[*key].as_str().is_some_and(|w| ways.contains(&w))).map(|(key, _)| *key);
+    parts.chain(looks).map(|key| (key.to_string(), wish[key].clone())).collect::<serde_json::Map<_, _>>().into()
 }
 
 /// How the page looks and where its cards are. The page decides what the words mean, so only their shape is checked here.
@@ -226,6 +235,8 @@ pub fn theme(view: &Value) -> ([u8; 3], bool) {
         "Royal" => ([7, 10, 26], false),
         "Arctic" => ([22, 28, 39], false),
         "Coffee" => ([20, 14, 10], false),
+        "Onyx" => ([14, 15, 18], false),
+        "Pearl" => ([234, 238, 244], true),
         "Sakura" => ([249, 227, 234], true),
         "Mint" => ([223, 241, 232], true),
         "Lavender" => ([233, 225, 249], true),

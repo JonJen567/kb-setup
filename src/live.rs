@@ -22,9 +22,6 @@ const PROGRAMS_EVERY: u64 = 2000;
 /// Copying the screen is the dear part, and Movie glides for over a second anyway, so alone it only looks every fourth turn.
 const MOVIE_TURNS: u32 = 4;
 
-/// Programs whose sound drives the Music effect. Games, calls and system sounds are ignored.
-const MUSIC: [&str; 10] = ["Spotify", "chrome", "msedge", "firefox", "opera", "opera_gx", "brave", "vivaldi", "zen", "arc"];
-
 pub fn glide(from: Rgb, to: Rgb, seconds: f64) -> Rgb {
     let k = 1.0 - (-seconds / MOVIE_SECONDS).exp();
     let most = MOVIE_LIMIT * seconds;
@@ -119,7 +116,7 @@ impl Live {
         let (mut meters, mut looked) = (Vec::new(), 0);
         while self.audio.load(Ordering::SeqCst) == turn {
             if now() >= looked + 2000 { // programs and outputs come and go
-                meters = sound::meters(|file| MUSIC.iter().any(|m| m.eq_ignore_ascii_case(stem(file))));
+                meters = sound::meters(|file| crate::games::is_music(stem(file)));
                 looked = now();
             }
             let loudest = sound::loudest(&meters);

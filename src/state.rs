@@ -1,12 +1,32 @@
 //! The room's settings: what is valid, how changes apply, and what a scene does.
-use crate::color::{look, EFFECTS};
+use crate::color::{look, EFFECTS, FLOWS};
 use serde_json::{json, Map, Value};
 
-pub const LOOK: [&str; 5] = ["color", "brightness", "effect", "speed", "palette"];
+pub const LOOK: [&str; 6] = ["color", "brightness", "effect", "speed", "intensity", "palette"];
 
 pub fn defaults() -> Value {
-    json!({ "power": true, "color": "#ff7a2f", "brightness": 80, "effect": "static", "speed": 40, "palette": ["#ff5a1f", "#ff2d6b", "#8a2bff"],
-        "scene": null, "devices": {}, "hue": {}, "groups": [], "scenes": [], "schedule": [], "away": 0, "keys": true })
+    json!({ "power": true, "color": "#ff7a2f", "brightness": 80, "effect": "static", "speed": 40, "intensity": 50, "palette": ["#ff5a1f", "#ff2d6b", "#8a2bff"],
+        "scene": null, "devices": {}, "hue": {}, "groups": [], "scenes": [], "schedule": [], "places": {}, "flow": "right", "away": 0, "keys": true })
+}
+
+/// Gives a fan or strip that is new here what its whole device had: its own colour, its place, its groups and scenes. Only once,
+/// so that what is changed later stays. The whole keeps its settings too, for when the parts are put together again.
+pub fn inherit(state: &Value, base: &str, part: &str) -> Value {
+    let mut next = state.clone();
+    if next["devices"][part].is_object() { return next; }
+    let own = next["devices"][base].clone();
+    next["devices"][part] = if own.is_object() { own } else { json!({}) };
+    let (whole, light) = (format!("devices/{base}"), format!("devices/{part}"));
+    let place = next["places"][&whole].clone();
+    if place.is_object() { next["places"][&light] = place; }
+    for group in next["groups"].as_array_mut().into_iter().flatten() {
+        if let Some(lights) = group["lights"].as_array_mut() { if lights.contains(&json!(whole)) && lights.len() < 100 { lights.push(json!(light)); } }
+    }
+    for scene in next["scenes"].as_array_mut().into_iter().flatten() {
+        let own = scene["devices"][base].clone();
+        if own.is_object() { scene["devices"][part] = own; }
+    }
+    next
 }
 
 /// Ready-made scenes, from the file the page uses too. Saved scenes have the same shape plus `devices` and `hue`,
@@ -37,14 +57,14 @@ type Rule = fn(&str, &Value) -> Option<bool>; // None: no such setting
 fn look_rule(key: &str, v: &Value) -> Option<bool> {
     Some(match key {
         "color" => is_hex(v),
-        "brightness" | "speed" => is_whole(v, 1, 100),
+        "brightness" | "speed" | "intensity" => is_whole(v, 1, 100),
         "effect" => v.as_str().is_some_and(|s| EFFECTS.contains(&s)),
         "palette" => list_of(v, 2, 6, is_hex),
         _ => return None,
     })
 }
 fn room_rule(key: &str, v: &Value) -> Option<bool> {
-    match key { "power" | "keys" => Some(v.is_boolean()), "away" => Some(is_whole(v, 0, 240)), _ => look_rule(key, v) }
+    match key { "power" | "keys" => Some(v.is_boolean()), "flow" => Some(v.as_str().is_some_and(|s| FLOWS.contains(&s))), "away" => Some(is_whole(v, 0, 240)), _ => look_rule(key, v) }
 }
 fn light_rule(key: &str, v: &Value) -> Option<bool> {
     match key { "on" | "included" => Some(v.is_boolean()), _ => look_rule(key, v).map(|ok| ok || v.is_null()) }
@@ -52,15 +72,22 @@ fn light_rule(key: &str, v: &Value) -> Option<bool> {
 fn is_light_map(v: &Value) -> bool {
     v.as_object().is_some_and(|m| m.iter().all(|(id, own)| is_id_text(id) && own.as_object().is_some_and(|o| o.iter().all(|(k, v)| light_rule(k, v) == Some(true)))))
 }
+/// "devices/keyboard" or "hue/" and a lamp's id.
+pub fn is_light(r: &str) -> bool { r.split_once('/').is_some_and(|(kind, id)| ["devices", "hue"].contains(&kind) && is_id_text(id)) }
+/// Where a light is on the map.
+fn is_place(v: &Value) -> bool {
+    let within = |key: &str, min: f64, max: f64| v[key].as_f64().is_some_and(|n| (min..=max).contains(&n));
+    within("x", 0.0, 1.0) && within("y", 0.0, 1.0) && (v["width"].is_null() || within("width", 0.0, 1.0)) && (v["turn"].is_null() || within("turn", 0.0, 360.0))
+}
 fn group_rule(key: &str, v: &Value) -> Option<bool> {
-    let is_light = |r: &Value| r.as_str().and_then(|s| s.split_once('/')).is_some_and(|(kind, id)| ["devices", "hue"].contains(&kind) && is_id_text(id));
+    let is_light = |r: &Value| r.as_str().is_some_and(is_light);
     Some(match key { "id" => is_id(v), "name" => is_name(v), "lights" => list_of(v, 0, 100, is_light), _ => return None })
 }
 fn scene_rule(key: &str, v: &Value) -> Option<bool> {
     Some(match key {
         "id" => is_id(v),
         "name" => is_name(v),
-        "look" => LOOK.iter().all(|k| look_rule(k, &v[*k]) == Some(true)),
+        "look" => LOOK.iter().all(|k| look_rule(k, &v[*k]) == Some(true) || (*k == "intensity" && v[*k].is_null())), // newer than the first scenes
         "devices" | "hue" => is_light_map(v),
         _ => return None,
     })
@@ -112,6 +139,17 @@ pub fn apply_patch(state: &Value, patch: &Value) -> Result<Value, String> {
             for (k, v) in clean { next[kind][id][k] = v; }
         }
     }
+    // null puts a light back where it is as standard.
+    let places = &patch["places"];
+    if !places.is_null() && !places.is_object() { return Err("Invalid places".into()); }
+    for (light, place) in places.as_object().into_iter().flatten() {
+        if !next["places"].is_object() { next["places"] = json!({}); }
+        let all = next["places"].as_object_mut().expect("just made");
+        if place.is_null() { all.remove(light); continue; }
+        if !is_light(light) || !is_place(place) || all.len() >= 300 { return Err("Invalid place".into()); }
+        let keep = ["x", "y", "width", "turn"].iter().filter(|k| !place[**k].is_null()).map(|k| (k.to_string(), place[*k].clone()));
+        all.insert(light.clone(), Value::Object(keep.collect()));
+    }
     for (list, rule, keys) in LISTS {
         let Some(items) = patch.get(list) else { continue };
         let Some(items) = items.as_array().filter(|a| a.len() <= 50) else { return Err(format!("Invalid {list}")) };
@@ -138,7 +176,7 @@ pub fn all_scenes(state: &Value) -> Vec<Value> {
 pub fn apply_scene(state: &Value, id: &str) -> Result<Value, String> {
     let scene = all_scenes(state).into_iter().find(|s| s["id"] == id).ok_or("That scene no longer exists")?;
     let mut next = state.clone();
-    for key in LOOK { next[key] = scene["look"][key].clone(); }
+    for key in LOOK { if !scene["look"][key].is_null() { next[key] = scene["look"][key].clone(); } } // a scene without an intensity keeps the one there is
     next["power"] = true.into();
     next["scene"] = id.into();
     for kind in ["devices", "hue"] {
@@ -146,7 +184,7 @@ pub fn apply_scene(state: &Value, id: &str) -> Result<Value, String> {
         let ids = [&state[kind], &scene[kind]].into_iter().filter_map(Value::as_object).flat_map(|m| m.keys());
         for light in ids {
             if lights.contains_key(light) { continue; }
-            let mut own = json!({ "color": null, "brightness": null, "effect": null, "speed": null, "palette": null, "on": true });
+            let mut own = json!({ "color": null, "brightness": null, "effect": null, "speed": null, "intensity": null, "palette": null, "on": true });
             for (k, v) in scene[kind][light].as_object().into_iter().flatten() { own[k] = v.clone(); }
             own["included"] = (state[kind][light]["included"] == true).into();
             lights.insert(light.clone(), own);

@@ -16,13 +16,19 @@ const OWED: u64 = 15_000; // how often to look for a program that still has to g
 const LISTEN: u64 = 3000; // how long to listen for which programs are playing sound
 const ENDED: u64 = 10_000; // a game is over when its window has been gone this long; launchers often restart it
 const SETTLE: u64 = 600;
-const BROWSERS: [&str; 9] = ["chrome", "msedge", "firefox", "opera", "opera_gx", "brave", "vivaldi", "zen", "arc"];
+const BROWSERS: [&str; 14] = ["chrome", "msedge", "firefox", "opera", "opera_gx", "brave", "vivaldi", "zen", "arc", "librewolf", "waterfox", "floorp", "chromium", "thorium"];
+/// Also in KB.Home's MediaVolume.cs.
+const PLAYERS: [&str; 18] = ["spotify", "applemusic", "itunes", "tidal", "deezer", "amazon music", "qobuz", "youtube music", "youtube-music", "foobar2000", "musicbee", "aimp", "winamp",
+    "vlc", "wmplayer", "microsoft.media.player", "plexamp", "cider"];
+const CALLS: [&str; 17] = ["discord", "discordcanary", "discordptb", "vesktop", "ts3client_win64", "ts3client_win32", "teamspeak", "mumble", "ms-teams", "teams", "zoom", "skype", "slack",
+    "telegram", "signal", "element", "guilded"];
 
 fn group_of(program: &str) -> Option<&'static str> {
-    let p = program.to_lowercase();
-    if p == "spotify" || BROWSERS.contains(&p.as_str()) { Some("media") } else if p == "discord" { Some("voice") } else { None }
+    if is_music(program) { Some("media") } else if CALLS.iter().any(|c| c.eq_ignore_ascii_case(program)) { Some("voice") } else { None }
 }
-fn is_browser(program: &str) -> bool { BROWSERS.contains(&program.to_lowercase().as_str()) }
+fn is_browser(program: &str) -> bool { BROWSERS.iter().any(|b| b.eq_ignore_ascii_case(program)) }
+/// Programs that play music or films. Games, calls and system sounds are something else.
+pub fn is_music(program: &str) -> bool { is_browser(program) || PLAYERS.iter().any(|p| p.eq_ignore_ascii_case(program)) }
 
 /// Ocean is calm and, unlike the effects that follow the screen, costs the game nothing.
 fn defaults() -> Value {
@@ -35,7 +41,11 @@ macro_rules! pattern { ($name:ident, $text:expr) => { static $name: LazyLock<Reg
 // The first guess for a game that has not been sorted yet. The Games page can change it.
 pattern!(TOGETHER, concat!("fortnite|valorant|rocket ?league|overwatch|roblox|minecraft|league of legends|counter-?strike|apex|dota|pubg|",
     "call of duty|battlefield|^rust$|rounds|bopl|crab game|among us|speedrunners|chicken horse|golf with|r\\.e\\.p\\.o|banana shooter|ea sports|",
-    "auto pets|castle crashers|terraria|tmodloader|spiderheck|big walk|kovaak|lethal company|fall guys|brawlhalla|smite|witch ?it|meccha"));
+    "auto pets|castle crashers|terraria|tmodloader|spiderheck|big walk|kovaak|lethal company|fall guys|brawlhalla|smite|witch ?it|meccha|",
+    "marvel rivals|rainbow six|the finals|helldivers|warframe|destiny 2|tarkov|hunt: showdown|dead by daylight|sea of thieves|deep rock|palworld|valheim|dayz|^ark: |warcraft|",
+    "final fantasy xiv|guild wars|elder scrolls online|lost ark|path of exile|halo infinite|splitgate|war thunder|world of tanks|world of warships|paladins|hearthstone|",
+    "team fortress|left 4 dead|garry's mod|phasmophobia|content warning|iracing|trackmania|street fighter|tekken|mortal kombat|nba 2k|arc raiders|naraka|stumble guys|",
+    "aim lab|teamfight|osu!|vrchat|rec room|unturned|7 days to die|risk of rain|overcooked|payday|insurgency|squad$|hell let loose|age of empires"));
 pub fn guess(name: &str) -> &'static str { if TOGETHER.is_match(name) { "multiplayer" } else { "story" } }
 
 pattern!(NOT_GAMES, "crash|redist|setup|install|unins|updater|anticheat|easyanti|battleye|wallpaper");

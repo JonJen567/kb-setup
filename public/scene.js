@@ -6,6 +6,12 @@ const Scene = (() => {
   const LAMPS = 8;     // lamps drawn on the wall; any beyond that share a place
   const COLUMNS = 23;  // columns of keys
   const OFF = [58, 60, 68];
+  // What its owner can choose for the picture. Each list starts with the standard one.
+  const DESKS = { dark: ['#23252c', '#3b3e48', '#101115'], walnut: ['#39241a', '#63402c', '#20130c'], oak: ['#80603c', '#bb905c', '#553c22'], white: ['#a9abb5', '#e2e3e8', '#83858f'] };
+  const WALLS = { dark: ['#16171c', '#1e2026'], blue: ['#111a30', '#1b2744'], warm: ['#2a1f1a', '#3b2c24'], grey: ['#444751', '#5a5d69'] };
+  const DARK = { metal: 'url(#metal)', side: '#0b0b0d', top: '#2c2d33', front: '#0e0f12', foot: '#0c0c0e', body: '#2b2b30', upper: '#33343b', wheel: '#17181b', band: '#3a3c44', cup: '#1a1b1f' };
+  const WHITE = { metal: 'url(#shell)', side: '#8d8f99', top: '#fbfbfc', front: '#2a2c33', foot: '#8d8f99', body: '#dcdde3', upper: '#e9e9ee', wheel: '#8d8f99', band: '#d5d6dd', cup: '#b4b6bf' };
+  let gear = DARK;
 
   function add(tag, attrs, parent = svg) {
     const node = document.createElementNS(NS, tag);
@@ -58,15 +64,16 @@ const Scene = (() => {
 
   /* ---- The room ---- */
 
-  function room() {
+  function room(has) {
+    const wall = WALLS[has.wall] || WALLS.dark, desk = DESKS[has.desk] || DESKS.dark;
     defs = add('defs', {});
     defs.innerHTML = `
       <filter id="soft" x="-40%" y="-80%" width="180%" height="260%"><feGaussianBlur stdDeviation="13"/></filter>
       <filter id="haze" x="-40%" y="-60%" width="180%" height="220%"><feGaussianBlur stdDeviation="34"/></filter>
-      <linearGradient id="wall" x2="0" y2="1"><stop offset="0" stop-color="#16171c"/><stop offset="1" stop-color="#1e2026"/></linearGradient>
+      <linearGradient id="wall" x2="0" y2="1"><stop offset="0" stop-color="${wall[0]}"/><stop offset="1" stop-color="${wall[1]}"/></linearGradient>
       <linearGradient id="floor" x2="0" y2="1"><stop offset="0" stop-color="#0c0d10"/><stop offset="1" stop-color="#15161a"/></linearGradient>
       <linearGradient id="glare" x2=".7" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".15"/><stop offset=".45" stop-color="#fff" stop-opacity="0"/></linearGradient>
-      <linearGradient id="top" x2="0" y2="1"><stop offset="0" stop-color="#23252c"/><stop offset="1" stop-color="#3b3e48"/></linearGradient>
+      <linearGradient id="top" x2="0" y2="1"><stop offset="0" stop-color="${desk[0]}"/><stop offset="1" stop-color="${desk[1]}"/></linearGradient>
       <linearGradient id="shell" x2="0" y2="1"><stop offset="0" stop-color="#f4f4f6"/><stop offset="1" stop-color="#b9bac2"/></linearGradient>
       <linearGradient id="metal" x2="0" y2="1"><stop offset="0" stop-color="#34363d"/><stop offset="1" stop-color="#1b1c20"/></linearGradient>`;
     // Three colours across the desk: what the screens show and what falls on the desk top.
@@ -87,11 +94,11 @@ const Scene = (() => {
     return halo;
   }
 
-  function deskTop() {
+  function deskTop(edge) {
     const corners = [[0, 0], [1000, 0], [1000, 400], [0, 400]].map(([u, v]) => project(u, v).join());
     for (const x of [232, 1150]) add('rect', { x, y: 452, width: 18, height: 8, fill: '#0b0c0e' });
     add('polygon', { points: corners.join(' '), fill: 'url(#top)' });
-    add('rect', { x: 200, y: 446, width: 1000, height: 14, fill: '#101115' });
+    add('rect', { x: 200, y: 446, width: 1000, height: 14, fill: edge });
     wash = add('polygon', { points: corners.join(' '), fill: 'url(#washed)', opacity: 0 });
     add('path', { d: `M${corners[0]}L${corners[1]}`, stroke: '#fff', 'stroke-opacity': 0.12, 'stroke-width': 1.5 });
   }
@@ -195,20 +202,23 @@ const Scene = (() => {
     edge = onDesk(box(70, 108, 870, 272, 20), {}, g);
     onDesk(box(75, 113, 860, 262, 16), { fill: '#19191b' }, g);
   }
-  function keyboard() {
-    const light = stopsOf('keylight', COLUMNS);
+  // Full size, without the number keys, or small.
+  function keyboard(size) {
+    const [columns, rows] = { compact: [18, 6], small: [15, 5] }[size] || [COLUMNS, 6];
+    const w = columns * 20.2 + 15.4, h = rows * 22.8 + 13.2, x0 = size === 'compact' || size === 'small' ? 610 - w : 170, y0 = 274 - h;
+    const light = stopsOf('keylight', columns);
     let glow, keys;
     const g = part('keyboard', (colors) => {
-      keys.forEach((k, i) => { const c = css(colors ? colors[Math.floor(((i + 0.5) / COLUMNS) * colors.length)] : OFF); set(k, 'fill', c); set(light[i], 'stop-color', c); });
+      keys.forEach((k, i) => { const c = css(colors ? colors[Math.floor(((i + 0.5) / columns) * colors.length)] : OFF); set(k, 'fill', c); set(light[i], 'stop-color', c); });
       set(glow, 'opacity', colors ? 0.6 : 0);
     });
-    glow = onDesk(box(170, 124, 480, 150, 12), { fill: 'url(#keylight)', filter: 'url(#soft)' }, g);
-    onDesk(box(170, 126, 480, 152, 9), { fill: '#0c0c0e' }, g);
-    onDesk(box(170, 124, 480, 150, 9), { fill: '#2b2b30' }, g, 4);
-    keys = Array.from({ length: COLUMNS }, (_, c) => {
+    glow = onDesk(box(x0, y0, w, h, 12), { fill: 'url(#keylight)', filter: 'url(#soft)' }, g);
+    onDesk(box(x0, y0 + 2, w, h + 2, 9), { fill: gear.foot }, g);
+    onDesk(box(x0, y0, w, h, 9), { fill: gear.body }, g, 4);
+    keys = Array.from({ length: columns }, (_, c) => {
       const column = add('g', {}, g);
-      for (let r = 0; r < 6; r++) {
-        const [x, y] = [179 + c * 20.2, 133 + r * 22.8];
+      for (let r = 0; r < rows; r++) {
+        const [x, y] = [x0 + 9 + c * 20.2, y0 + 9 + r * 22.8];
         const quad = [[x, y], [x + 16, y], [x + 16, y + 18], [x, y + 18]].map(([u, v]) => { const [px, py] = project(u, v); return `${px.toFixed(1)},${(py - 4).toFixed(1)}`; });
         add('polygon', { points: quad.join(' ') }, column);
       }
@@ -219,34 +229,49 @@ const Scene = (() => {
     let logo, glow;
     const g = part('mouse', (c) => { glowing(glow, 0.45)(c); set(logo, 'fill', css(c ? c[0] : OFF)); });
     glow = onDesk(box(690, 176, 70, 124, 32), { filter: 'url(#soft)' }, g);
-    onDesk(box(694, 182, 62, 112, 30), { fill: '#0c0c0e' }, g);
-    onDesk(box(695, 176, 60, 112, 29), { fill: '#33343b' }, g, 7);
-    onDesk(box(720, 192, 10, 26, 5), { fill: '#17181b' }, g, 7);
+    onDesk(box(694, 182, 62, 112, 30), { fill: gear.foot }, g);
+    onDesk(box(695, 176, 60, 112, 29), { fill: gear.upper }, g, 7);
+    onDesk(box(720, 192, 10, 26, 5), { fill: gear.wheel }, g, 7);
     logo = onDesk(disc(725, 252, 11), {}, g, 7);
   }
-  function controller() {
+  // For PlayStation 5 in white, for PlayStation 4 in black, or with the sticks of an Xbox controller.
+  function controller(kind) {
+    const xbox = kind === 'xbox', white = kind !== 'xbox' && kind !== 'ps4';
     const bar = 'M822 176h70l-4 36q-31 10-62 0z';
     const shell = 'M796 184q24-20 48-10h26q24-10 48 10 22 60 14 108-14 24-34 0l-16-28h-50l-16 28q-20 24-34 0-8-48 14-108z';
     let glow, edge;
     const g = part('controller', (c) => { glowing(glow, 0.8)(c); set(edge, 'stroke', css(c ? c[0] : OFF)); });
     glow = onDesk(box(806, 160, 102, 66, 12), { filter: 'url(#soft)' }, g);
-    onDesk(shell, { fill: '#6f7079' }, g);
-    onDesk(shell, { fill: '#dfe0e7' }, g, 6);
-    edge = onDesk(bar, { 'stroke-width': 5, 'stroke-linejoin': 'round', fill: '#f5f5f8' }, g, 6);
-    for (const x of [834, 880]) onDesk(disc(x, 250, 11), { fill: '#29292d' }, g, 9);
+    onDesk(shell, { fill: white ? '#6f7079' : '#0c0c0e' }, g);
+    onDesk(shell, { fill: white ? '#dfe0e7' : '#34363d' }, g, 6);
+    edge = onDesk(xbox ? disc(857, 196, 9) : bar, { 'stroke-width': xbox ? 4 : 5, 'stroke-linejoin': 'round', fill: white ? '#f5f5f8' : '#1b1c20' }, g, 6);
+    for (const [x, y] of xbox ? [[824, 214], [878, 250]] : [[834, 250], [880, 250]]) onDesk(disc(x, y, 11), { fill: white ? '#29292d' : '#141518' }, g, 9);
+    if (xbox) { onDesk('M832 240h8v8h8v8h-8v8h-8v-8h-8v-8h8z', { fill: '#141518' }, g, 8); for (const [x, y] of [[892, 204], [892, 226], [880, 215], [904, 215]]) onDesk(disc(x, y, 5), { fill: '#141518' }, g, 8); }
   }
-  function tower(logo) {
+  // Kinds: with three fans in front, closed with a line of light, small, or with a lit logo as HP's.
+  function tower(kind) {
+    const logo = kind === 'logo';
     let glow, light;
     const g = part('tower', (c) => { glowing(glow, 0.55)(c); set(light, 'stroke', css(c ? c[0] : OFF)); if (!logo) set(light, 'stroke-opacity', c ? 1 : 0.5); });
-    add('path', { d: 'M1226 240L1204 254V460H1226z', fill: '#0b0b0d' }, g);
-    add('path', { d: 'M1204 254L1226 240H1376L1362 254z', fill: '#2c2d33' }, g);
-    add('rect', { x: 1214, y: 252, width: 154, height: 212, rx: 6, fill: 'url(#metal)' }, g);
+    const y0 = kind === 'small' ? 344 : 252;
+    add('path', { d: `M1226 ${y0 - 12}L1204 ${y0 + 2}V460H1226z`, fill: gear.side }, g);
+    add('path', { d: `M1204 ${y0 + 2}L1226 ${y0 - 12}H1376L1362 ${y0 + 2}z`, fill: gear.top }, g);
+    add('rect', { x: 1214, y: y0, width: 154, height: 464 - y0, rx: 6, fill: gear.metal }, g);
+    if (kind === 'small' || kind === 'plain') {
+      const line = kind === 'small' ? 'M1238 440H1344' : 'M1240 272V444';
+      glow = add('path', { d: line, stroke: '#000', 'stroke-width': 14, filter: 'url(#soft)' }, g);
+      const under = glow;
+      painters.tower = (c) => { set(under, 'stroke', css(c ? c[0] : OFF)); set(under, 'opacity', c ? 0.6 : 0); set(light, 'stroke', css(c ? c[0] : OFF)); };
+      light = add('path', { d: line, fill: 'none', 'stroke-width': 5, 'stroke-linecap': 'round' }, g);
+      add('circle', { cx: 1344, cy: y0 + 20, r: 5, fill: 'none', stroke: '#6a6d79', 'stroke-width': 2 }, g);
+      return;
+    }
     if (logo) {
       glow = add('path', { d: 'M1291 300L1329 338L1291 376L1253 338Z', filter: 'url(#soft)' }, g);
       light = add('path', { d: 'M1291 312L1317 338L1291 364L1265 338Z', fill: 'none', 'stroke-width': 8, 'stroke-linejoin': 'round' }, g);
     } else {
       glow = add('rect', { x: 1232, y: 274, width: 118, height: 180, rx: 12, filter: 'url(#soft)' }, g);
-      add('rect', { x: 1228, y: 268, width: 126, height: 188, rx: 8, fill: '#0e0f12' }, g);
+      add('rect', { x: 1228, y: 268, width: 126, height: 188, rx: 8, fill: gear.front }, g);
       light = add('path', { d: 'M1291 280a28 28 0 1 0 .01 0M1291 346a28 28 0 1 0 .01 0M1291 412a28 28 0 1 0 .01 0', fill: 'none', 'stroke-width': 5 }, g);
       for (const y of [308, 374, 440]) add('circle', { cx: 1291, cy: y, r: 6, fill: '#2c2d33' }, g);
     }
@@ -256,8 +281,8 @@ const Scene = (() => {
     const g = part('headset', (c) => { glowing(glow, 0.5)(c); set(rings, 'stroke', css(c ? c[0] : OFF)); });
     glow = add('ellipse', { cx: x, cy: 246, rx: 42, ry: 26, filter: 'url(#soft)' }, g);
     add('path', { d: `M${x} 190v104M${x - 24} 296h48`, stroke: '#24262b', 'stroke-width': 8, 'stroke-linecap': 'round' }, g);
-    add('path', { d: `M${x - 32} 242v-16a32 34 0 0 1 64 0v16`, fill: 'none', stroke: '#3a3c44', 'stroke-width': 9, 'stroke-linecap': 'round' }, g);
-    for (const s of [-1, 1]) add('rect', { x: x + s * 33 - 10, y: 228, width: 20, height: 40, rx: 9, fill: '#1a1b1f' }, g);
+    add('path', { d: `M${x - 32} 242v-16a32 34 0 0 1 64 0v16`, fill: 'none', stroke: gear.band, 'stroke-width': 9, 'stroke-linecap': 'round' }, g);
+    for (const s of [-1, 1]) add('rect', { x: x + s * 33 - 10, y: 228, width: 20, height: 40, rx: 9, fill: gear.cup }, g);
     rings = add('path', { d: `M${x - 44} 238v20M${x + 44} 238v20`, 'stroke-width': 4, 'stroke-linecap': 'round' }, g);
   }
   function speakers(left, right) {
@@ -265,7 +290,7 @@ const Scene = (() => {
     const g = part('speakers', (c) => { glows.forEach((n) => glowing(n, 0.5)(c)); rings.forEach((n) => set(n, 'stroke', css(c ? c[0] : OFF))); });
     for (const x of [left, right]) {
       glows.push(add('rect', { x: x - 26, y: 180, width: 52, height: 110, filter: 'url(#soft)' }, g));
-      add('rect', { x: x - 25, y: 178, width: 50, height: 112, rx: 8, fill: 'url(#metal)' }, g);
+      add('rect', { x: x - 25, y: 178, width: 50, height: 112, rx: 8, fill: gear.metal }, g);
       add('circle', { cx: x, cy: 202, r: 9, fill: '#0c0d10' }, g);
       add('circle', { cx: x, cy: 250, r: 17, fill: '#0c0d10' }, g);
       rings.push(add('circle', { cx: x, cy: 250, r: 19, fill: 'none', 'stroke-width': 3 }, g));
@@ -274,7 +299,7 @@ const Scene = (() => {
   function microphone(x) {
     add('ellipse', { cx: x, cy: 330, rx: 34, ry: 8, fill: '#131417' });
     add('path', { d: `M${x} 328v-40M${x - 14} 276q14 16 28 0`, stroke: '#26282e', 'stroke-width': 6, fill: 'none' });
-    add('rect', { x: x - 15, y: 204, width: 30, height: 76, rx: 15, fill: 'url(#metal)' });
+    add('rect', { x: x - 15, y: 204, width: 30, height: 76, rx: 15, fill: gear.metal });
     add('path', { d: `M${x - 15} 244h30`, stroke: '#0c0d10', 'stroke-width': 3 });
   }
   // A light strip along the back of the desk, shining up the wall.
@@ -297,7 +322,8 @@ const Scene = (() => {
     built = key;
     svg.replaceChildren();
     painters = {};
-    room();
+    gear = has.gear === 'white' ? WHITE : DARK;
+    room(has);
     // What moves the air hangs on the left. Panels go there too when that wall is free. The top right corner belongs to the switch.
     const air = has.ac || has.fan || has.vent;
     if (has.panels) wallPanels(has.panels, air ? 1120 : 78, air ? 112 : 56, air);
@@ -305,7 +331,7 @@ const Scene = (() => {
     if (has.vent) vent(has.ac || has.fan ? (has.panels ? 352 : 1250) : 170, has.ac || has.fan ? (has.panels ? 70 : 150) : 104);
     if (has.fan) standingFan(186);
     if (has.strip) strip();
-    deskTop();
+    deskTop((DESKS[has.desk] || DESKS.dark)[2]);
 
     const list = has.screens.length ? has.screens : [];
     const all = sizes(list, has.speakers ? 600 : 740);
@@ -320,11 +346,11 @@ const Scene = (() => {
     });
     if (has.speakers) speakers(left - 44, right + 44);
     if (has.headset) headset(has.speakers ? Math.min(right + 134, 1146) : Math.min(right + 60, 1070));
-    if (has.tower) tower(has.logo);
+    if (has.tower) tower(has.pc);
     if (has.mousepad) mousepad();
-    if (has.keyboard) keyboard();
+    if (has.keyboard) keyboard(has.keys);
     if (has.mouse) mouse();
-    if (has.controller) controller();
+    if (has.controller) controller(has.pad);
     if (has.microphone) microphone(Math.max(290, left - (has.speakers ? 110 : 60)));
   }
 

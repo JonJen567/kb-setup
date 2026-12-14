@@ -45,7 +45,7 @@ fn flicker(x: f64, t: f64) -> f64 {
 
 /// What one light shows.
 #[derive(Clone, Debug)]
-pub struct Look { pub color: Rgb, pub brightness: f64, pub effect: String, pub speed: f64, pub palette: Vec<Rgb> }
+pub struct Look { pub color: Rgb, pub brightness: f64, pub effect: String, pub speed: f64, pub intensity: f64, pub palette: Vec<Rgb> }
 
 /// Its own settings where it has them, the room's otherwise.
 /// A light with its own colour but no effect of its own holds that colour steady.
@@ -56,6 +56,7 @@ pub fn look(state: &Value, own: &Value) -> Look {
         brightness: either("brightness").as_f64().unwrap_or(100.0),
         effect: own["effect"].as_str().or(if own["color"].is_null() { state["effect"].as_str() } else { None }).unwrap_or("static").into(),
         speed: either("speed").as_f64().unwrap_or(40.0),
+        intensity: either("intensity").as_f64().unwrap_or(50.0),
         palette: either("palette").as_array().map(|p| p.iter().map(|c| hex_to_rgb(c.as_str().unwrap_or("#000000"))).collect()).unwrap_or_default(),
     }
 }
@@ -63,6 +64,23 @@ pub fn look(state: &Value, own: &Value) -> Look {
 /// Readings of the PC, for the effects that follow it.
 #[derive(Clone, Default, Debug)]
 pub struct Live { pub screen: Option<Vec<Rgb>>, pub movie: Option<Vec<Rgb>>, pub level: f64 }
+
+/// The picture's colour, made stronger or calmer: 50 leaves it as it is.
+fn intense(rgb: Rgb, intensity: f64) -> Rgb {
+    let k = (intensity - 50.0) / 50.0;
+    if k == 0.0 { return rgb.map(round); }
+    let grey = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+    let rich = rgb.map(|c| (grey + (c - grey) * (1.0 + k * if k > 0.0 { 0.8 } else { 0.6 })).max(0.0) * (1.0 + 0.5 * k));
+    let over = rich.iter().cloned().fold(255.0, f64::max) / 255.0; // all three together, so the colour stays the same one
+    rich.map(|c| round(c / over))
+}
+
+/// How bright Music is at a sound level. A low intensity only sways, a high one goes dark between the beats.
+fn beat(level: f64, intensity: f64) -> f64 {
+    let k = (intensity - 50.0) / 50.0;
+    let least = if k < 0.0 { 0.08 - 0.62 * k } else { 0.08 * (1.0 - k) };
+    least + (1.0 - least) * (level * (1.0 + 0.5 * k.max(0.0))).min(1.0)
+}
 
 /// Colour at position x (0 = left of the desk, 1 = right) and time t in seconds.
 pub fn color_at(look: &Look, x: f64, t: f64, live: &Live) -> Rgb {
@@ -73,7 +91,7 @@ pub fn color_at(look: &Look, x: f64, t: f64, live: &Live) -> Rgb {
         "cycle" => hue_to_rgb(phase),
         "wave" => hue_to_rgb(phase - x),
         "blend" => blend(),
-        "music" => scale(blend(), 0.08 + 0.92 * live.level),
+        "music" => scale(blend(), beat(live.level, look.intensity)),
         "breathe" => scale(base, 0.12 + 0.88 * (0.5 + 0.5 * (2.0 * PI * phase).cos())),
         "candle" => {
             let f = flicker(x, t);
@@ -83,10 +101,50 @@ pub fn color_at(look: &Look, x: f64, t: f64, live: &Live) -> Rgb {
             let Some(columns) = (if look.effect == "screen" { &live.screen } else { &live.movie }) else { return scale(base, 0.3) };
             let p = x.clamp(0.0, 1.0) * (columns.len() - 1) as f64;
             let i = (p as usize).min(columns.len() - 2);
-            mix(columns[i], columns[i + 1], p - i as f64)
+            let k = p - i as f64;
+            intense(std::array::from_fn(|c| columns[i][c] + (columns[i + 1][c] - columns[i][c]) * k), look.intensity)
         }
         _ => base,
     }
+}
+
+/// The ways an effect can move over the map of the room.
+pub const FLOWS: [&str; 5] = ["right", "left", "up", "down", "out"];
+
+/// Where one point of a light is. On the map 0,0 is far to the left and 1,1 near to the right, and it is twice as wide as deep.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot { pub own: f64, pub x: f64, pub y: f64 } // own: its place on the device as standard, which never changes
+
+/// Where a light's points are. `positions` are their standard places from left to right and `depth` how near it is.
+/// `place` is where its owner put it, if anywhere: the middle, how wide it is, and by how many degrees it is turned.
+pub fn spots(positions: &[f64], depth: f64, place: &Value) -> Vec<Spot> {
+    let from = positions.iter().cloned().fold(f64::INFINITY, f64::min);
+    let span = positions.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - from;
+    let (Some(x), Some(y)) = (place["x"].as_f64(), place["y"].as_f64()) else {
+        return positions.iter().map(|p| Spot { own: *p, x: *p, y: depth }).collect();
+    };
+    let (width, turned) = (place["width"].as_f64().unwrap_or(span), place["turn"].as_f64().unwrap_or(0.0) * PI / 180.0);
+    positions.iter().map(|p| {
+        let k = if span > 0.0 { ((p - from) / span - 0.5) * width } else { 0.0 };
+        Spot { own: *p, x: x + k * turned.cos(), y: y + k * turned.sin() * 2.0 }
+    }).collect()
+}
+
+/// How far along the effect's way a spot is.
+pub fn along(flow: &str, s: &Spot) -> f64 {
+    match flow {
+        "left" => 1.0 - s.x,
+        "up" => 1.0 - s.y,
+        "down" => s.y,
+        "out" => (s.x - 0.5).hypot((s.y - 0.5) / 2.0) / 0.5f64.hypot(0.25),
+        _ => s.x,
+    }
+}
+
+/// Colour of one spot. The screen's colours always lie from left to right, and a candle flickers on its own wherever it stands.
+pub fn color_on_map(look: &Look, spot: &Spot, flow: &str, t: f64, live: &Live) -> Rgb {
+    let x = match look.effect.as_str() { "candle" => spot.own, "screen" | "movie" => spot.x, _ => along(flow, spot) };
+    color_at(look, x, t, live)
 }
 
 /// Screen averages come out dull and dark: lift the colour away from grey and brighten it.

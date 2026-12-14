@@ -1,9 +1,9 @@
 // How the page looks and where its cards are. Everything chosen here is kept in data.view, and only what differs from the
 // standard: { theme, accent, corners, size, menu, start, away: [pages], cards: { 'lights.left': [cards] }, hidden: [cards], columns: { page } }.
-const LIGHT_THEMES = ['Frost', 'Sand', 'Sakura', 'Mint', 'Lavender'];
-const THEMES = ['Midnight', 'Black', 'Graphite', 'Ocean', 'Forest', 'Plum', 'Ember', 'Synthwave', 'Neon', 'Aurora', 'Sunset', 'Galaxy', 'Matrix', 'Crimson', 'Royal', 'Arctic', 'Coffee', ...LIGHT_THEMES];
+const LIGHT_THEMES = ['Pearl', 'Frost', 'Sand', 'Sakura', 'Mint', 'Lavender'];
+const THEMES = ['Midnight', 'Black', 'Graphite', 'Ocean', 'Forest', 'Plum', 'Ember', 'Synthwave', 'Neon', 'Aurora', 'Sunset', 'Galaxy', 'Matrix', 'Crimson', 'Royal', 'Arctic', 'Coffee', 'Onyx', ...LIGHT_THEMES];
 // The accent of a theme that has one of its own. The others follow the lights.
-const OWN_ACCENTS = { Synthwave: '#ff5fc4', Neon: '#19e6ff', Aurora: '#5cf2b8', Sunset: '#ffa45c', Galaxy: '#a99cff', Matrix: '#3dff7a', Crimson: '#ff6b7a', Royal: '#f3c75a', Arctic: '#8fd0ea', Coffee: '#e6b98a', Sakura: '#b82c62', Mint: '#0f7a52', Lavender: '#6a45c9' };
+const OWN_ACCENTS = { Synthwave: '#ff5fc4', Neon: '#19e6ff', Aurora: '#5cf2b8', Sunset: '#ffa45c', Galaxy: '#a99cff', Matrix: '#3dff7a', Crimson: '#ff6b7a', Royal: '#f3c75a', Arctic: '#8fd0ea', Coffee: '#e6b98a', Onyx: '#5c9dff', Pearl: '#1f5fc7', Sakura: '#b82c62', Mint: '#0f7a52', Lavender: '#6a45c9' };
 const ACCENTS = [['Orange', '#ff9f0a'], ['Yellow', '#ffd60a'], ['Green', '#30d158'], ['Cyan', '#64d2ff'], ['Blue', '#4098ff'], ['Purple', '#bf7bff'], ['Pink', '#ff5c8a'], ['Red', '#ff5a50'], ['White', '#ffffff']];
 const LOOK_CHOICES = {
   corners: [['', 'Round'], ['soft', 'Soft'], ['square', 'Square']],

@@ -1,4 +1,5 @@
-//! Looks for devices on the home network, only when asked to on the Setup page. It takes about three seconds.
+//! Looks for devices on the home network: when asked to on the Setup page, and for a Hue Bridge or fan that no longer
+//! answers where it was, as routers hand out new addresses now and then. It takes about three seconds.
 //! Each kind is asked in the way its maker meant it: by its name (mDNS), or by a call to everyone.
 use crate::util::{is_home_ip, now, spawn};
 use serde_json::{json, Value};
@@ -41,19 +42,40 @@ fn ask(from: &str, port: u16, messages: &[(Vec<u8>, &str, u16)], read: impl Fn(&
     found
 }
 
+const ALL: &str = "255.255.255.255";
+fn one(brand: &str, ip: &str, name: &str) -> Option<Value> { Some(json!({ "brand": brand, "ip": ip, "name": name.trim().chars().take(40).collect::<String>() })) }
+
+/// Those that answer to one of these names.
+fn named(me: &str, names: &[(&str, &str)]) -> Vec<Value> {
+    let asked: Vec<_> = names.iter().enumerate().map(|(n, (_, s))| (question(0x4b00 + n as u16, s), "224.0.0.251", 5353)).collect();
+    ask(me, 0, &asked, |d, ip| {
+        let n = (d.len() > 12 && d[6..8] != [0, 0]).then(|| u16::from_be_bytes([d[0], d[1]]).wrapping_sub(0x4b00) as usize)?;
+        one(names.get(n)?.0, ip, "")
+    })
+}
+fn fans(me: &str) -> Vec<Value> { ask(me, 0, &[(crate::fan::packet(1, 0), ALL, crate::fan::PORT)], |d, ip| crate::fan::parse(d).ok().and_then(|_| one("blauberg", ip, ""))) }
+
+fn addresses(found: Vec<Value>) -> Vec<String> { found.iter().filter_map(|f| f["ip"].as_str().map(str::to_string)).collect() }
+pub fn bridge_addresses() -> Vec<String> { own_address().map_or_else(Vec::new, |me| addresses(named(&me, &NAMES[..1]))) }
+pub fn fan_addresses() -> Vec<String> { own_address().map_or_else(Vec::new, |me| addresses(fans(&me))) }
+
+/// When to look again for something that is gone: often at first, as the network may just be starting, then rarely.
+#[derive(Default)]
+pub struct Patience { tries: u64, next: u64 }
+impl Patience {
+    pub fn is_up(&mut self, now: u64) -> bool {
+        if now < self.next { return false; }
+        self.tries += 1;
+        self.next = now + if self.tries < 6 { 15_000 } else { 180_000 };
+        true
+    }
+}
+
 pub fn run() -> Vec<Value> {
-    const ALL: &str = "255.255.255.255";
     let Some(me) = own_address() else { return Vec::new() };
-    let one = |brand: &str, ip: &str, name: &str| Some(json!({ "brand": brand, "ip": ip, "name": name.trim().chars().take(40).collect::<String>() }));
     type Job = Box<dyn FnOnce(String) -> Vec<Value> + Send>;
     let jobs: Vec<Job> = vec![
-        Box::new(move |me| {
-            let asked: Vec<_> = NAMES.iter().enumerate().map(|(n, (_, s))| (question(0x4b00 + n as u16, s), "224.0.0.251", 5353)).collect();
-            ask(&me, 0, &asked, |d, ip| {
-                let n = (d.len() > 12 && d[6..8] != [0, 0]).then(|| u16::from_be_bytes([d[0], d[1]]).wrapping_sub(0x4b00) as usize)?;
-                one(NAMES.get(n)?.0, ip, "")
-            })
-        }),
+        Box::new(|me| named(&me, &NAMES)),
         Box::new(move |me| ask(&me, 4002, &[(crate::lamps::govee_message("scan", json!({ "account_topic": "reserve" })), "239.255.255.250", 4001)], |d, ip| {
             let v: Value = serde_json::from_slice(d).ok()?;
             (v["msg"]["cmd"] == "scan").then(|| one("govee", ip, v["msg"]["data"]["sku"].as_str().unwrap_or("")))?
@@ -64,7 +86,7 @@ pub fn run() -> Vec<Value> {
             (f.get("ret")? == "OK").then(|| one("daikin", ip, &crate::util::unescape(f.get("name").map_or("", |n| n))))?
         })),
         Box::new(move |me| ask(&me, 0, &[(br#"{"t":"scan"}"#.to_vec(), ALL, 7000)], |d, ip| serde_json::from_slice::<Value>(d).ok().filter(|v| v["pack"].is_string()).and_then(|_| one("gree", ip, "")))),
-        Box::new(move |me| ask(&me, 0, &[(crate::fan::packet(1, 0), ALL, crate::fan::PORT)], |d, ip| crate::fan::parse(d).ok().and_then(|_| one("blauberg", ip, "")))),
+        Box::new(|me| fans(&me)),
     ];
     let running: Vec<_> = jobs.into_iter().map(|job| { let me = me.clone(); let (tx, rx) = std::sync::mpsc::channel(); spawn(move || { let _ = tx.send(job(me)); }); rx }).collect();
     running.into_iter().filter_map(|r| r.recv_timeout(Duration::from_secs(6)).ok()).flatten().collect()

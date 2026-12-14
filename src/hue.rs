@@ -1,6 +1,7 @@
 //! Philips Hue Bridge over its local HTTPS API (CLIP v2). Nothing goes to the cloud.
-use crate::color::{color_at, look, rgb_to_hue, round, Live};
+use crate::color::{color_on_map, look, rgb_to_hue, round, spots, Live};
 use crate::engine::Engine;
+use crate::search::{bridge_addresses, Patience};
 use crate::util::{base64, compare, from_base64, is_ipv4, lock, now, sleep, text, Res};
 use crate::web::{connect_unchecked, exchange, Request};
 use native_tls::TlsStream;
@@ -13,6 +14,8 @@ use std::time::Duration;
 const GAP: u64 = 110; // the bridge handles about 10 light commands a second
 const REFRESH: u64 = 60_000;
 const TIMEOUT: Duration = Duration::from_secs(4);
+const SILENT: &str = "No Hue Bridge answers at";
+const ANOTHER: &str = "This is not the bridge that was paired. Pair again.";
 
 /// The bridge's certificate is not from a public authority, so it is read once
 /// when pairing and every later connection must present the same one.
@@ -40,8 +43,8 @@ impl Link {
         let mut stream = match kept {
             Some((_, stream)) => stream,
             None => {
-                let (stream, certificate) = connect_unchecked(ip, TIMEOUT).map_err(|_| format!("No Hue Bridge answers at {ip}"))?;
-                if certificate != der(bridge["cert"].as_str().unwrap_or("")) { return Err("This is not the bridge that was paired. Pair again.".into()); }
+                let (stream, certificate) = connect_unchecked(ip, TIMEOUT).map_err(|_| format!("{SILENT} {ip}"))?;
+                if certificate != der(bridge["cert"].as_str().unwrap_or("")) { return Err(ANOTHER.into()); }
                 stream
             }
         };
@@ -58,7 +61,7 @@ impl Link {
 /// Works only within 30 seconds of someone pressing the button on the bridge.
 pub fn pair(ip: &str) -> Res<Value> {
     if !is_ipv4(ip) { return Err("Enter the bridge address as four numbers, such as 192.168.1.20".into()); }
-    let (_, certificate) = connect_unchecked(ip, TIMEOUT).map_err(|_| format!("No Hue Bridge answers at {ip}"))?;
+    let (_, certificate) = connect_unchecked(ip, TIMEOUT).map_err(|_| format!("{SILENT} {ip}"))?;
     let mut bridge = json!({ "ip": ip, "cert": pem(&certificate) });
     let answer = Link::default().request(&bridge, "POST", "/api", r#"{"devicetype":"room_lights#pc"}"#)?;
     let answer = &answer[0];
@@ -70,12 +73,13 @@ pub fn pair(ip: &str) -> Res<Value> {
     Ok(bridge)
 }
 
-/// What a lamp should be doing right now, as a CLIP v2 body.
+/// What a lamp should be doing right now, as a CLIP v2 body. `x` is its standard place among the lamps, from left to right.
 pub fn target(state: &Value, light: &Value, x: f64, t: f64, live: &Live, dim: f64) -> Value {
     let own = &state["hue"][light["id"].as_str().unwrap_or("")];
     if state["power"] != true || own["on"] == false || dim <= 0.0 { return json!({ "on": { "on": false } }); }
     let mine = look(state, own);
-    let (xy, level) = rgb_to_hue(color_at(&mine, x, t, live));
+    let spot = spots(&[x], crate::engine::LAMP_DEPTH, &state["places"][format!("hue/{}", light["id"].as_str().unwrap_or(""))])[0];
+    let (xy, level) = rgb_to_hue(color_on_map(&mine, &spot, state["flow"].as_str().unwrap_or("right"), t, live));
     let mut body = json!({ "on": { "on": true } });
     // A dark moment in a moving effect stays at the lamp's minimum: switching off and on would flash.
     if light["dimmable"] == true { body["dimming"] = json!({ "brightness": round(level * mine.brightness * dim).max(1.0) as i64 }); }
@@ -134,15 +138,34 @@ impl Hue {
         match id { Some(id) => { last.remove(id); } None => last.clear() }
     }
 
+    /// The bridge has a new address when the router gave it one. Only the one that was paired has its certificate, and
+    /// nothing but that is read from the others.
+    fn find_again(&self, addresses: Vec<String>, certificate_at: impl Fn(&str) -> Option<Vec<u8>>) -> bool {
+        let old = lock(&self.bridge).clone();
+        let paired = der(old["cert"].as_str().unwrap_or(""));
+        let Some(ip) = addresses.into_iter().find(|ip| !paired.is_empty() && certificate_at(ip).as_ref() == Some(&paired)) else { return false };
+        let mut bridge = lock(&self.bridge);
+        if *bridge != old || old["ip"] == ip.as_str() { return false; } // paired or removed meanwhile, or it is back where it was
+        bridge["ip"] = ip.into();
+        true
+    }
+
     pub fn run(&self, engine: &Arc<Engine>, live: &crate::live::Live) {
-        let (mut refreshed, mut next) = (0, 0);
+        let (mut refreshed, mut next, mut patience) = (0, 0, Patience::default());
         while engine.running() {
             if !lock(&self.bridge)["key"].is_string() { sleep(1000); continue; }
             match self.pass(engine, live, &mut refreshed, &mut next) {
-                Ok(()) => sleep(GAP),
+                Ok(()) => { patience = Patience::default(); sleep(GAP); }
                 Err(e) => {
+                    let gone = e.starts_with(SILENT) || e == ANOTHER;
                     *lock(&self.error) = Some(text(e));
                     refreshed = 0;
+                    if gone && patience.is_up(now()) && self.find_again(bridge_addresses(), |ip| connect_unchecked(ip, TIMEOUT).ok().map(|(_, certificate)| certificate)) {
+                        eprintln!("{} The Hue Bridge has a new address", crate::win::clock().0);
+                        self.resend(None);
+                        crate::app::save();
+                        continue;
+                    }
                     sleep(3000);
                 }
             }
@@ -161,11 +184,16 @@ impl Hue {
         for i in 0..mine.len() {
             let n = (*next + i) % mine.len();
             let id = mine[n]["id"].as_str().unwrap_or("");
-            let body = target(&state, &mine[n], (n as f64 + 0.5) / mine.len() as f64, now() as f64 / 1000.0, &calm, dim);
+            let blink = engine.blinking(&format!("hue/{id}"), now());
+            let mut body = target(&state, &mine[n], (n as f64 + 0.5) / mine.len() as f64, now() as f64 / 1000.0, &calm, dim);
+            if let Some(lit) = blink { // a lamp without brightness has only on and off
+                body = json!({ "on": { "on": lit } });
+                if lit && mine[n]["dimmable"] == true { body["dimming"] = json!({ "brightness": 100 }); }
+            }
             if lock(&self.last).get(id) == Some(&body) { continue; }
             let moving = look(&state, &state["hue"][id]).effect != "static";
             let mut sent = body.clone();
-            sent["dynamics"] = json!({ "duration": if moving { (mine.len() as u64 * GAP).max(400) } else { 300 } });
+            sent["dynamics"] = json!({ "duration": if blink.is_some() { 100 } else if moving { (mine.len() as u64 * GAP).max(400) } else { 300 } });
             lock(&self.last).insert(id.into(), body); // before sending, so that a change of mind meanwhile is not lost
             if let Err(e) = self.request("PUT", &format!("/clip/v2/resource/light/{id}"), &sent.to_string()) {
                 lock(&self.last).remove(id);
@@ -175,5 +203,25 @@ impl Hue {
             break;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_paired_bridge_is_found_again() {
+        let hue = Hue::new(json!({ "ip": "192.168.1.9", "cert": pem(b"mine"), "key": "k" }));
+        let at = |ip: &str| match ip { "192.168.1.20" => Some(b"another".to_vec()), "192.168.1.30" => Some(b"mine".to_vec()), _ => None };
+        assert!(!hue.find_again(vec!["192.168.1.10".into(), "192.168.1.20".into()], at));
+        assert_eq!(lock(&hue.bridge)["ip"], "192.168.1.9");
+        assert!(hue.find_again(vec!["192.168.1.20".into(), "192.168.1.30".into()], at));
+        assert_eq!(*lock(&hue.bridge), json!({ "ip": "192.168.1.30", "cert": pem(b"mine"), "key": "k" }));
+        assert!(!hue.find_again(vec!["192.168.1.30".into()], at), "it is there already");
+        assert!(!Hue::new(json!({})).find_again(vec!["192.168.1.30".into()], |_| Some(Vec::new())));
+        let mut patience = Patience::default();
+        let looks = (0..1_000_000u64).step_by(1000).filter(|now| patience.is_up(*now)).count();
+        assert!((8..=12).contains(&looks), "{looks}");
     }
 }

@@ -71,6 +71,7 @@ pub fn save_now() {
     config["picture"] = lock(&a.picture).clone();
     config["view"] = lock(&a.view).clone();
     config["openrgb"] = a.rgb_program.saved();
+    a.openrgb.saved(&mut config["openrgb"]);
     let spotify = a.media.spotify.saved();
     if !spotify.is_null() { config["spotify"] = spotify; }
     if let Some(dpi) = *lock(&a.mouse.wanted) { config["mouse"] = json!({ "dpi": dpi }); }
@@ -165,6 +166,7 @@ pub fn rename(id: &str, name: &str) -> Res<()> {
     if name.is_empty() { return Err("Give it a name".into()); }
     for list in [&a.lamps, &a.air.units] { for s in lock(list).iter_mut().filter(|s| s["id"] == id) { s["name"] = name.clone().into(); } }
     for e in a.engine.entries() { let mut i = lock(&e.info); if i.id == id { i.name = name.clone(); } }
+    a.openrgb.rename(id, &name);
     save();
     Ok(())
 }
@@ -329,13 +331,18 @@ pub fn serve(root: PathBuf, port: u16, with_devices: bool) -> Res<()> {
         live, engine, mouse,
         hue: Hue::new(bridge),
         fan: Fan::new(config["fan"]["ip"].as_str().unwrap_or(""), fan::PORT),
-        openrgb: OpenRgb::new(Box::new(move |info, device| adding.add(info, device)), Box::new(move |id| dropping.remove(id)), openrgb::PORT),
+        openrgb: OpenRgb::new(Box::new(move |info, device| {
+            let (id, base) = { let i = lock(&info); (i.id.clone(), i.part_of.clone()) };
+            if let Some(base) = base { let _ = adding.adjust(|s| Ok(state::inherit(s, &base, &id))); }
+            adding.add(info, device);
+        }), Box::new(move |id| dropping.remove(id)), openrgb::PORT),
         media: Media { sound: Sound::default(), spotify: Arc::new(spotify), youtube: YouTube::new() },
         games: Games::new(&config["games"], Box::new(Here)),
         updates: Updates::default(),
         storage: Storage::new(&config["storage"]),
         config: Mutex::new(config),
     };
+    started.openrgb.remember(&lock(&started.config)["openrgb"]);
     let _ = APP.set(started);
     let a = app();
     let _ = a.engine.on_found.set(Box::new(|id| {

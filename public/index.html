@@ -101,8 +101,30 @@
             <input type="range" id="brightness" min="1" max="100"></div>
           <div class="slider" id="speedField"><label for="speed">Speed</label><output id="speedOut"></output>
             <input type="range" id="speed" min="1" max="100"></div>
+          <div class="slider" id="intensityField"><label for="intensity">Intensity</label><output id="intensityOut"></output>
+            <input type="range" id="intensity" min="1" max="100"></div>
         </div>
       </div>
+    </section>
+
+    <section class="panel" id="mapPanel" data-card="map" data-name="Light map">
+      <div class="head"><h2>Light map</h2><button type="button" class="small" id="mapReset">Put all back</button></div>
+      <p class="note">Your room seen from above. Drag each light to where it stands, and effects move through the room the right way.</p>
+      <div class="map" id="map"><canvas id="mapField" width="32" height="16" aria-hidden="true"></canvas>
+        <span class="edge">Far side</span><div class="floor" id="mapFloor"></div><span class="edge">Where you sit</span></div>
+      <div id="mapTools">
+        <div class="head"><h3 id="mapName"></h3>
+          <button type="button" class="small" id="mapBlink">Blink</button>
+          <button type="button" class="small" id="mapLook">Effects</button>
+          <button type="button" class="small" id="mapBack">Put back</button></div>
+        <div class="sliders" id="mapShape">
+          <div class="slider"><label for="mapWidth">Length</label><output id="mapWidthOut"></output><input type="range" id="mapWidth" min="3" max="100"></div>
+          <div class="slider"><label for="mapTurn">Turned</label><output id="mapTurnOut"></output><input type="range" id="mapTurn" min="0" max="360" step="5"></div>
+        </div>
+      </div>
+      <p class="note" id="mapHint">Choose a light to turn it, or to let it blink so you see which it is.</p>
+      <div class="choice" role="group" aria-label="Effects move"><span class="caption">Effects move</span><div class="choose" id="flow"></div></div>
+      <p class="note" id="flowNote">This is for Wave, Blend and Music. Screen and Movie always follow the picture from left to right.</p>
     </section>
 
     <section class="panel" data-card="schedule" data-name="Schedule">
@@ -148,8 +170,8 @@
   <div class="page" data-in="air" id="airPage" role="tabpanel" aria-labelledby="tabAir">
     <h2 class="title" id="airTitle">Air</h2>
     <div class="zone units" data-zone="top" id="units">
-      <section class="panel" id="fanPanel" data-card="fan" data-name="Blauberg fan">
-        <div class="head"><h2>Blauberg fan</h2><input type="checkbox" class="switch" id="fanOn" aria-label="Blauberg fan"></div>
+      <section class="panel" id="fanPanel" data-card="fan" data-name="Ventilation fan">
+        <div class="head"><h2>Ventilation fan</h2><input type="checkbox" class="switch" id="fanOn" aria-label="Ventilation fan"></div>
         <div class="fanface" id="fanFace" aria-hidden="true"><svg viewBox="0 0 200 200"><circle cx="100" cy="100" r="96" class="rim"/><g class="blades"><path d="M97 86C90 62 98 28 122 13c22 4 38 18 45 35-22-1-44 14-53 42z" transform="rotate(0 100 100)"/><path d="M97 86C90 62 98 28 122 13c22 4 38 18 45 35-22-1-44 14-53 42z" transform="rotate(60 100 100)"/><path d="M97 86C90 62 98 28 122 13c22 4 38 18 45 35-22-1-44 14-53 42z" transform="rotate(120 100 100)"/><path d="M97 86C90 62 98 28 122 13c22 4 38 18 45 35-22-1-44 14-53 42z" transform="rotate(180 100 100)"/><path d="M97 86C90 62 98 28 122 13c22 4 38 18 45 35-22-1-44 14-53 42z" transform="rotate(240 100 100)"/><path d="M97 86C90 62 98 28 122 13c22 4 38 18 45 35-22-1-44 14-53 42z" transform="rotate(300 100 100)"/></g><circle cx="100" cy="100" r="17" class="hub"/></svg><p class="huge" id="fanBig"></p></div>
         <p class="note" id="fanNote"></p>
         <div id="fanControls">
@@ -331,7 +353,8 @@
       <section class="panel" data-card="brands" data-name="Lights from more brands">
         <div class="head"><h2>Lights from more brands</h2><button type="button" class="small" id="rgbGet">Get OpenRGB</button><input type="checkbox" class="switch" id="rgbUse" aria-label="Use OpenRGB"></div>
         <p class="note" id="rgbNow"></p>
-        <p class="note">OpenRGB is a free program that knows most keyboards, mice, fans, memory and graphics cards. Close iCUE, Synapse, G HUB or Armoury Crate while you use it, as two programs at once fight over the lights.</p>
+        <div class="row" id="rgbParts" hidden><label class="name" for="rgbApart">Each fan and strip on its own<small>Off makes one light of everything on the same controller</small></label><input type="checkbox" class="switch" id="rgbApart"></div>
+        <p class="note">OpenRGB is a free program that knows most keyboards, mice, fans and strips. Memory, graphics cards and many motherboards show up only when you start OpenRGB yourself as administrator. Close iCUE, Synapse, G HUB or Armoury Crate while you use it, as two programs at once fight over the lights.</p>
         <p class="error" id="rgbError" role="alert" hidden></p>
       </section>
     </div>
@@ -353,7 +376,8 @@
         <div class="actions"><button type="button" id="arrangeToo">Arrange cards</button></div></section>
       <section class="panel" data-card="parts" data-name="The picture of your desk"><h2>The picture of your desk</h2>
         <p class="note">It shows what KB.Setup finds. Add what it can’t see, or leave something out.</p>
-        <div class="chips" id="parts" role="group" aria-label="What the picture shows"></div></section>
+        <div class="chips" id="parts" role="group" aria-label="What the picture shows"></div>
+        <div class="list" id="partLooks"></div></section>
       <section class="panel" data-card="about" data-name="KB.Setup"><h2>KB.Setup</h2>
         <div class="list">
           <div class="row"><div class="name">Version<small id="versionNow"></small></div><button type="button" class="small" id="updateLook" hidden>Check for updates</button></div>
@@ -384,6 +408,7 @@
 <script src="scene.js"></script>
 <script src="app.js"></script>
 <script src="look.js"></script>
+<script src="map.js"></script>
 <script src="storage.js"></script>
 </body>
 </html>

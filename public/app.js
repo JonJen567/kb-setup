@@ -6,11 +6,11 @@ const EFFECT_NAMES = {
   static: 'Solid', breathe: 'Breathe', candle: 'Candle', cycle: 'Cycle', wave: 'Wave', blend: 'Blend', music: 'Music', screen: 'Screen', movie: 'Movie',
 };
 const EFFECT_NOTES = {
-  music: 'The lights pulse with sound from Spotify and web browsers. Games, calls and other sounds are ignored.',
+  music: 'The lights pulse with sound from music players and web browsers. Games, calls and other sounds are ignored.',
   screen: 'The lights follow your main screen quickly, left to right. Good for games. Nothing is recorded.',
   movie: 'The lights slowly glide along with the film on your main screen. Cuts and flashes are smoothed out. Nothing is recorded.',
 };
-const OWN = { color: null, brightness: null, effect: null, speed: null, palette: null };
+const OWN = { color: null, brightness: null, effect: null, speed: null, intensity: null, palette: null };
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const WEEK = [1, 2, 3, 4, 5, 6, 0]; // Monday first
 const RAINBOW = 'linear-gradient(to right, red, #ff0, lime, cyan, blue, #f0f, red)';
@@ -20,7 +20,7 @@ let pending = {};      // changes not yet sent
 let sending = false;
 let stopped = false;
 let shape = '';        // what the lists were last built from
-let target = 'room';   // 'room' or a group id: what the main controls change
+let target = 'room';   // 'room', a group id or one light: what the main controls change
 let editing = null;    // the group being edited, or null
 let choosing = false;  // whether the Hue list shows every lamp, to add or remove some
 let timer = null;      // the schedule entry being edited, or null
@@ -70,12 +70,17 @@ function banner(text) { $('banner').textContent = text; $('banner').hidden = !te
 const ownOf = (ref) => { const [kind, id] = ref.split('/'); return data.state[kind][id] || {}; };
 const hasOwn = (own) => Object.keys(OWN).some((k) => own[k]);
 const usedLamps = () => data.hue.lights.filter((l) => data.state.hue[l.id]?.included);
-const group = () => data.state.groups.find((g) => g.id === target);
 // Every light the app controls, as { ref, name }.
 const allLights = () => [
   ...data.devices.map((d) => ({ ref: `devices/${d.id}`, name: d.name })),
   ...usedLamps().map((l) => ({ ref: `hue/${l.id}`, name: l.name })),
 ];
+// What the main controls change when it is not the whole room: a group, or one light as a group of its own.
+const group = () => {
+  if (!target.includes('/')) return data.state.groups.find((g) => g.id === target);
+  const one = allLights().find((l) => l.ref === target);
+  return one && { id: target, name: one.name, lights: [target], single: true };
+};
 // A group remembers lamps that were removed from the app, but they take no part.
 const members = () => allLights().filter((l) => group().lights.includes(l.ref)).map((l) => l.ref);
 // The look the main controls display.
@@ -83,6 +88,7 @@ const targetLook = () => Color.look(data.state, (group() && members().length) ? 
 
 function merge(into, patch) {
   for (const [k, v] of Object.entries(patch)) {
+    if (k === 'places') { into.places = { ...into.places, ...v }; continue; }
     if (k !== 'devices' && k !== 'hue') { into[k] = v; continue; }
     into[k] ??= {};
     for (const [id, values] of Object.entries(v)) into[k][id] = { ...into[k][id], ...values };
@@ -216,24 +222,36 @@ function editTimer(s) {
 
 /* ---- Lists ---- */
 
-// "Match room", colour and on/off for one light.
+// Brightness, a way to the other settings, and "Match room", under the name of one light.
+function finer(ref, name, dimmable = true) {
+  const level = el('input', { type: 'range', min: 1, max: 100, aria: { label: `Brightness of ${name}` }, data: { level: ref },
+    oninput: () => changeLight(ref, { brightness: +level.value }) });
+  return el('div', { className: 'finer' }, ...(dimmable ? [level, el('output')] : []),
+    el('button', { type: 'button', className: 'small', textContent: 'Match room', data: { own: ref }, onclick: () => changeLight(ref, OWN) }),
+    el('button', { type: 'button', className: 'small', textContent: 'Effects', title: 'Choose colours, effect and speed for only this light', aria: { label: `Effects of ${name}` },
+      onclick: () => chooseLight(ref) }));
+}
+function chooseLight(ref) {
+  target = ref;
+  editing = null;
+  render();
+  if (shows('colour')) items.colour.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+}
+
+// Colour and on/off for one light.
 function controls(ref, name) {
   const color = el('input', { type: 'color', title: 'Give this light its own colour', aria: { label: `Colour of ${name}` },
     data: { follows: ref }, oninput: () => changeLight(ref, { color: color.value, effect: null }) });
   const on = el('input', { type: 'checkbox', className: 'switch', aria: { label: name }, data: { on: ref },
     onchange: () => changeLight(ref, { on: on.checked }) });
-  return [
-    el('button', { type: 'button', className: 'small', textContent: 'Match room', data: { own: ref },
-      onclick: () => changeLight(ref, OWN) }),
-    color, on,
-  ];
+  return [color, on];
 }
 
 function buildLists() {
   $('devices').replaceChildren(...data.devices.map((d) => el('div', { className: 'row' },
     el('span', { className: 'kind' }, deviceIcon(d)),
     el('div', { className: 'name' }, d.name, el('small', { data: { status: d.id } })),
-    ...controls(`devices/${d.id}`, d.name))));
+    ...controls(`devices/${d.id}`, d.name), finer(`devices/${d.id}`, d.name))));
   if (!data.devices.length) $('devices').append(el('p', { className: 'note', textContent: 'No lights found yet. Add yours on the Setup page.' }));
 
   const { lights, paired, error } = data.hue;
@@ -249,7 +267,7 @@ function buildLists() {
     if (l.room !== room) { room = l.room; out.push(el('h3', { textContent: room })); }
     const detail = l.color ? [] : [el('small', { textContent: 'White only' })];
     if (!all) {
-      out.push(el('div', { className: 'row' }, el('span', { className: 'kind' }, icon('bulb')), el('div', { className: 'name' }, l.name, ...detail), ...controls(`hue/${l.id}`, l.name)));
+      out.push(el('div', { className: 'row' }, el('span', { className: 'kind' }, icon('bulb')), el('div', { className: 'name' }, l.name, ...detail), ...controls(`hue/${l.id}`, l.name), finer(`hue/${l.id}`, l.name, l.dimmable)));
       continue;
     }
     const tick = el('input', { type: 'checkbox', className: 'pick', id: `pick-${l.id}`, checked: used.includes(l),
@@ -261,7 +279,7 @@ function buildLists() {
   $('lampEdit').textContent = choosing ? 'Done' : 'Choose lamps';
 
   $('targets').replaceChildren(
-    ...[{ id: 'room', name: 'Whole room' }, ...data.state.groups].map((g) => el('button', {
+    ...[{ id: 'room', name: 'Whole room' }, ...data.state.groups, ...(group()?.single ? [group()] : [])].map((g) => el('button', {
       type: 'button', textContent: g.name, data: { target: g.id }, onclick: () => { target = g.id; editing = null; render(); } })),
     el('button', { type: 'button', className: 'new', textContent: 'New group', onclick: () => editGroup(null) }),
   );
@@ -290,16 +308,29 @@ const nothingYet = () => !data.devices.length && !data.hue.paired && !units().le
 // What the picture shows: what was found, unless its owner decided otherwise.
 const PARTS = [['screens', 'Screens'], ['keyboard', 'Keyboard'], ['mouse', 'Mouse'], ['mousepad', 'Mousepad'], ['tower', 'PC'], ['controller', 'Controller'],
   ['headset', 'Headset'], ['speakers', 'Speakers'], ['microphone', 'Microphone']];
+// How those parts look. The first of each list is the standard, and is not kept.
+const LOOKS = [
+  ['pc', 'PC', [['auto', 'As found'], ['fans', 'Tower with fans'], ['plain', 'Plain tower'], ['small', 'Small PC'], ['laptop', 'Laptop']]],
+  ['keys', 'Keyboard', [['full', 'Full size'], ['compact', 'Without number keys'], ['small', 'Small']]],
+  ['pad', 'Controller', [['auto', 'As found'], ['ps5', 'PlayStation 5'], ['ps4', 'PlayStation 4'], ['xbox', 'Xbox']]],
+  ['gear', 'Colour of your things', [['black', 'Black'], ['white', 'White']]],
+  ['desk', 'Desk', [['dark', 'Dark'], ['walnut', 'Walnut'], ['oak', 'Oak'], ['white', 'White']]],
+  ['wall', 'Wall', [['dark', 'Dark'], ['blue', 'Blue'], ['warm', 'Warm'], ['grey', 'Grey']]],
+];
+const hasLaptop = () => (data.picture.pc ? data.picture.pc === 'laptop' : data.pc.laptop);
 function foundParts() {
   const here = new Set(data.devices.map(partOf));
-  const { laptop } = data.pc;
+  const laptop = hasLaptop();
   return { screens: true, keyboard: !laptop || here.has('keyboard'), mouse: !laptop || here.has('mouse'), mousepad: here.has('mousepad'), tower: !laptop || here.has('tower'),
     controller: here.has('controller'), headset: here.has('headset'), speakers: here.has('speakers'), microphone: false };
 }
 function buildPicture() {
   const has = { ...foundParts(), ...data.picture };
   const panels = data.devices.find((d) => d.kind === 'panels');
-  Scene.build({ ...has, screens: has.screens ? data.pc.screens : [], laptop: data.pc.laptop, logo: data.devices.some((d) => d.id === 'pclogo'),
+  const pad = data.devices.find((d) => partOf(d) === 'controller');
+  has.pc ??= data.devices.some((d) => d.id === 'pclogo') ? 'logo' : 'fans';
+  has.pad ??= !pad ? 'xbox' : /dualshock/i.test(pad.name) ? 'ps4' : /dualsense|playstation/i.test(pad.name) ? 'ps5' : 'xbox';
+  Scene.build({ ...has, screens: has.screens ? data.pc.screens : [], laptop: hasLaptop(),
     strip: data.devices.some((d) => d.kind === 'strip'), panels: panels ? panels.positions.length : 0,
     ac: units().some((u) => u.kind === 'ac'), fan: units().some((u) => u.kind === 'fan'), vent: !!data.fan.ip });
 }
@@ -309,6 +340,7 @@ function render() {
   const { state, devices, hue } = data;
   for (const id of ['dpi', 'dpinote']) items[id].firstElementChild.hidden = !mouseHere();
   $('huePanel').hidden = !hue.paired;
+  $('mapPanel').hidden = !allLights().length;
   $('deskPanel').hidden = !devices.length && hue.paired;
   $('welcome').hidden = !nothingYet();
   renderFan();
@@ -325,7 +357,7 @@ function render() {
   renderSetup();
   // Rebuild the lists only when their contents change, so focus and open pickers survive.
   const now = JSON.stringify([devices.map((d) => d.id), hue.paired, hue.error, hue.lights, usedLamps().length,
-    usedLamps().map((l) => l.id), choosing, state.groups, state.scenes, state.schedule]);
+    usedLamps().map((l) => l.id), choosing, state.groups, state.scenes, state.schedule, group()?.single && target]);
   if (now !== shape) {
     const focused = document.activeElement?.id;
     shape = now;
@@ -336,6 +368,12 @@ function render() {
   }
   document.querySelectorAll('[data-follows]').forEach((i) => {
     if (i !== document.activeElement) i.value = ownOf(i.dataset.follows).color || state.color;
+  });
+  document.querySelectorAll('[data-level]').forEach((i) => {
+    const level = ownOf(i.dataset.level).brightness || state.brightness;
+    if (i !== document.activeElement || +i.value !== level) i.value = level;
+    i.style.setProperty('--at', `${level}%`);
+    i.nextElementSibling.textContent = `${level}%`;
   });
   document.querySelectorAll('[data-own]').forEach((b) => { b.hidden = !hasOwn(ownOf(b.dataset.own)); });
   document.querySelectorAll('[data-on]').forEach((s) => { s.checked = ownOf(s.dataset.on).on !== false; });
@@ -357,7 +395,7 @@ function render() {
   $('look').hidden = !!editing;
   $('targetName').textContent = g ? g.name : 'Whole room';
   $('targetName').parentElement.hidden = !g; // the button above already says it
-  $('targetEdit').hidden = !g;
+  $('targetEdit').hidden = !g || !!g.single;
   $('targetOn').hidden = !g;
   $('targetFollow').hidden = !refs.some((ref) => hasOwn(ownOf(ref)));
   $('targetOn').checked = refs.some((ref) => ownOf(ref).on !== false);
@@ -380,12 +418,13 @@ function render() {
   const own = accent && readable(Color.hexToRgb(accent));
   document.documentElement.style.setProperty('--accent', `rgb(${(own || readable(lit)).join()})`);
   document.documentElement.style.setProperty('--from', `rgb(${(own || lit).join(' ')} / .45)`);
-  for (const key of ['brightness', 'speed']) {
+  for (const key of ['brightness', 'speed', 'intensity']) {
     $(key).value = look[key];
     $(key).style.setProperty('--at', `${look[key]}%`);
     $(`${key}Out`).textContent = `${look[key]}%`;
   }
   $('speedField').hidden = !Color.USES_SPEED.includes(look.effect);
+  $('intensityField').hidden = !Color.USES_INTENSITY.includes(look.effect);
   const usesPalette = Color.USES_PALETTE.includes(look.effect);
   $('colorPart').hidden = usesPalette;
   $('palettePart').hidden = !usesPalette;
@@ -405,6 +444,7 @@ function render() {
 
   $('hueError').textContent = hue.error || '';
   $('hueError').hidden = !hue.error;
+  renderMap();
   renderLook();
   renderArranging();
 }
@@ -627,7 +667,7 @@ const BRANDS = {
   lifx: ['LIFX', 'bulb', 'Its address is in the LIFX app, or in your router’s.'],
   daikin: ['Daikin air conditioner', 'air', 'Works with the older Wi-Fi adapters. Newer ones work through Home Assistant.'],
   gree: ['Gree air conditioner', 'air', 'Also sold as Cooper & Hunter, Sinclair, Tosot and other names.'],
-  blauberg: ['Blauberg fan', 'fan', 'Your router’s app lists its address.'],
+  blauberg: ['Blauberg or Vents fan', 'fan', 'Your router’s app lists its address.'],
   plug: ['Shelly or Tasmota plug', 'plug', 'For a fan or heater that hangs on a smart plug.'],
   ha: ['Home Assistant', 'home', ''],
 };
@@ -671,10 +711,10 @@ function myDevices() {
   const list = data.devices.map((d) => {
     const mine = data.added.includes(d.id);
     return { id: d.id, name: d.name, icon: deviceIcon(d), about: { connected: 'Connected', connecting: 'Connecting…' }[d.status] || d.detail, bad: d.status === 'unavailable',
-      rename: mine, remove: mine ? 'Remove' : d.status === 'unavailable' ? 'Forget' : '' };
+      rename: mine || d.id.startsWith('rgb-'), remove: mine ? 'Remove' : d.status === 'unavailable' ? 'Forget' : '' };
   });
   if (data.hue.paired) list.push({ id: 'hue', name: 'Philips Hue', icon: icon('bulb'), about: data.hue.error || `${usedLamps().length} of ${data.hue.lights.length} lamps used`, bad: !!data.hue.error, remove: 'Remove' });
-  if (data.fan.ip) list.push({ id: 'blauberg', name: 'Blauberg fan', icon: icon('fan'), about: data.fan.error || `At ${data.fan.ip}`, bad: !!data.fan.error, remove: 'Remove' });
+  if (data.fan.ip) list.push({ id: 'blauberg', name: 'Ventilation fan', icon: icon('fan'), about: data.fan.error || `At ${data.fan.ip}`, bad: !!data.fan.error, remove: 'Remove' });
   for (const u of units()) list.push({ id: u.id, name: u.name, icon: icon({ ac: 'air', plug: 'plug', humidifier: 'drop' }[u.kind] || 'fan'), about: u.brand === 'ha' ? 'Through Home Assistant' : BRANDS[u.brand][0], rename: true, remove: 'Remove' });
   if (data.home.connected) list.push({ id: 'home', name: 'Home Assistant', icon: icon('home'), about: data.home.url, remove: 'Disconnect' });
   return list;
@@ -714,7 +754,7 @@ function renderSetup() {
     $('searchText').textContent = searching ? 'Searching…' : found ? 'Search again' : 'Search my network';
     const fresh = (found || []).filter((f) => !has(f));
     $('searchNote').textContent = searching ? 'This takes a few seconds.'
-      : !found ? 'Finds Hue, WLED, Govee, Nanoleaf and LIFX lights, Daikin and Gree air conditioners, Blauberg fans, Shelly plugs and Home Assistant.'
+      : !found ? 'Finds Hue, WLED, Govee, Nanoleaf and LIFX lights, Daikin and Gree air conditioners, Blauberg and Vents fans, Shelly plugs and Home Assistant.'
         : fresh.length ? '' : found.length ? 'Everything that answered is already here.' : 'Nothing answered. Check that the devices are on the same network as this PC, or add one by its address.';
     $('searchNote').hidden = !$('searchNote').textContent;
     $('results').replaceChildren(...fresh.map((f) => {
@@ -725,16 +765,22 @@ function renderSetup() {
         el('button', { type: 'button', className: 'small', textContent: busy ? 'Adding…' : f.brand === 'ha' ? 'Connect' : 'Add', disabled: !!adding, aria: { label: `Add ${f.name || title}` }, onclick: () => addDevice(f.brand, f.ip) }));
     }));
     const parts = { ...foundParts(), ...data.picture };
+    const choose = async (id, value, standard) => {
+      const wish = { ...data.picture, [id]: value };
+      if (value === standard) delete wish[id];   // as found, so it follows what is found again
+      data.picture = wish;
+      render();
+      $(`part-${id}`).focus();
+      try { data = await api('/api/picture', wish); render(); } catch (e) { banner(`Change not applied: ${e.message}`); }
+    };
     $('parts').replaceChildren(...PARTS.map(([id, label]) => {
-      const tick = el('input', { type: 'checkbox', id: `part-${id}`, checked: parts[id], onchange: async () => {
-        const wish = { ...data.picture, [id]: tick.checked };
-        if (tick.checked === foundParts()[id]) delete wish[id];   // as found, so it follows what is found again
-        data.picture = wish;
-        render();
-        $(`part-${id}`).focus();
-        try { data = await api('/api/picture', wish); render(); } catch (e) { banner(`Change not applied: ${e.message}`); }
-      } });
+      const tick = el('input', { type: 'checkbox', id: `part-${id}`, checked: parts[id], onchange: () => choose(id, tick.checked, foundParts()[id]) });
       return el('label', {}, tick, el('span', {}, label));
+    }));
+    $('partLooks').replaceChildren(...LOOKS.map(([id, label, ways]) => {
+      const pick = el('select', { className: 'text', id: `part-${id}`, onchange: () => choose(id, pick.value, ways[0][0]) }, ...options(ways));
+      pick.value = data.picture[id] || ways[0][0];
+      return el('div', { className: 'row' }, el('label', { className: 'name', htmlFor: `part-${id}` }, label), pick);
     }));
   }
   $('addGo').disabled = !!adding;
@@ -746,6 +792,8 @@ function renderSetup() {
   $('rgbGet').textContent = p.busy ? 'Getting it…' : 'Get OpenRGB';
   $('rgbUse').hidden = !p.installed;
   if (p.installed) $('rgbUse').checked = p.use;
+  $('rgbParts').hidden = !connected || !data.openrgb.several;
+  $('rgbApart').checked = !data.openrgb.together;
   $('rgbNow').textContent = (connected ? `OpenRGB is connected, with ${others} ${others === 1 ? 'light' : 'lights'} KB.Setup can’t reach by itself.`
     : p.running ? 'OpenRGB is starting…' : p.installed ? 'OpenRGB is here but not running. It stops by itself when it finds nothing KB.Setup needs it for.'
       : p.possible ? 'Not in use.' : 'To use it, install it from openrgb.org, open its SDK Server tab and choose Start Server.')
@@ -994,10 +1042,10 @@ function buildMode(mode) {
     el('div', { className: 'head' }, el('h2', {}, MODE_NAMES[mode]), el('button', { type: 'button', className: 'small', textContent: 'Turn on now', data: { start: mode },
       aria: { label: `Turn on ${MODE_NAMES[mode]} mode now` }, onclick: () => switchMode('/api/games/start', { mode }) })),
     el('p', { className: 'note' }, MODE_NOTES[mode]),
-    el('div', { className: 'list' }, row('light', 'Lights', lights), row('media', 'Music and browsers', VOLUMES, 'Spotify, YouTube and other websites'), row('voice', 'Discord', VOLUMES)),
+    el('div', { className: 'list' }, row('light', 'Lights', lights), row('media', 'Music and browsers', VOLUMES, 'Spotify, Apple Music, YouTube and others'), row('voice', 'Calls', VOLUMES, 'Discord, Teams, TeamSpeak and others')),
     el('h3', {}, 'Close these programs when a game starts'),
     closing,
-    el('p', { className: 'note' }, programs.length ? 'A program that is playing sound stays open. If a video is playing in Chrome, only its window stays. Nothing is opened again afterwards.' : 'Open the programs you want closed, then come back here to pick them.'),
+    el('p', { className: 'note' }, programs.length ? 'A program that is playing sound stays open. If a video is playing in a browser, only its window stays. Nothing is opened again afterwards.' : 'Open the programs you want closed, then come back here to pick them.'),
   );
 }
 
@@ -1068,36 +1116,61 @@ const DEMO_SCREEN = [[139, 163, 199], [125, 158, 172], [90, 150, 120], [76, 140,
 const DEMO_MOVIE = [[40, 60, 120], [90, 60, 130], [220, 110, 70], [255, 160, 80], [160, 80, 90], [50, 50, 110]];
 const demoLive = (t) => ({ level: Math.abs(Math.sin(t * 4)) ** 3, screen: DEMO_SCREEN, movie: DEMO_MOVIE });
 
+// The dot and the slider of each light in the lists have the colour it shows right now, not the one chosen for it.
+function paintList(at, lit, calm) {
+  for (const dot of document.querySelectorAll('[data-follows]')) {
+    const ref = dot.dataset.follows;
+    const [kind, id] = ref.split('/');
+    const own = ownOf(ref);
+    const on = lit(own) && (kind === 'hue' || data.devices.find((d) => d.id === id)?.status === 'connected');
+    const spots = on ? spotsOf(ref) : [];
+    const few = spots.length > 5 ? [0, 1, 2, 3, 4].map((n) => spots[Math.round(n * (spots.length - 1) / 4)]) : spots;
+    const white = kind === 'hue' && data.hue.lights.find((l) => l.id === id)?.color === false;   // only its strength follows
+    const seen = (rgb) => (white ? Color.scale([255, 214, 170], Math.max(...rgb) / 255) : rgb);
+    const colors = few.map((spot) => `rgb(${seen(at(own, spot, kind === 'hue' ? calm : live)).join()})`);
+    const shown = colors.length ? `linear-gradient(to right, ${[...colors, colors.at(-1)].join()})` : 'linear-gradient(#0008, #0008)';
+    if (dot.dataset.shown === shown) continue;
+    dot.dataset.shown = shown;
+    const row = dot.closest('.row');
+    row.style.setProperty('--shown', shown);
+    row.classList.toggle('dark', !colors.length);
+  }
+}
+
 // Runs the same colour code as the hardware loop, about 30 times a second.
 let lastPaint = 0;
 let lastGlow = 0;
+let lastSeen = 0;
 function paint(now) {
   requestAnimationFrame(paint);
-  if (!data || (!shows('picture', 'colour') && now - lastGlow < 200) || now - lastPaint < 32) return;
+  if (!data || (!shows('picture', 'colour', 'map') && now - lastGlow < 200) || now - lastPaint < 32) return;
   lastPaint = now;
   const { state, devices } = data;
   const t = Date.now() / 1000;
-  const at = (own, x) => {
+  const calm = { ...live, level: live.calm };   // Hue lamps are too slow for single beats
+  const at = (own, spot, seen = live) => {
     const look = Color.look(state, own);
-    return Color.scale(Color.colorAt(look, x, t, live), 0.5 + (0.5 * look.brightness) / 100);
+    return Color.scale(Color.colorOnMap(look, spot, state.flow, t, seen), 0.5 + (0.5 * look.brightness) / 100);
   };
   const lit = (own) => state.power && !data.away && own.on !== false;
   const shown = {};
   const onWall = [];   // lamps of any brand
   for (const d of devices) {
     const own = state.devices[d.id] || {};
-    const colors = lit(own) && d.status === 'connected' ? d.positions.map((x) => at(own, x)) : null;
+    const colors = lit(own) && d.status === 'connected' ? spotsOf(`devices/${d.id}`).map((spot) => at(own, spot)) : null;
     if (d.kind === 'lamp') onWall.push(colors && colors[0]); else shown[partOf(d)] ??= colors;
   }
   const used = usedLamps();
-  const places = used.length + onWall.length;
-  if (shows('picture')) Scene.draw(shown, [...used.map((l, i) => (lit(state.hue[l.id]) ? at(state.hue[l.id], i / places) : null)), ...onWall]);
+  if (shows('picture')) Scene.draw(shown, [...used.map((l) => (lit(state.hue[l.id]) ? at(state.hue[l.id], spotsOf(`hue/${l.id}`)[0], calm) : null)), ...onWall]);
+  if (shows('map')) paintMap(at, lit);
+
+  if (shows('desk', 'hue') && now - lastSeen > 90) { lastSeen = now; paintList(at, lit, calm); }
 
   if (now - lastGlow > 200) {
     lastGlow = now;
     [...$('ambient').children].forEach((glow, i) => {
       const on = state.power && !data.away;
-      const c = `rgb(${at({}, i / 2).join()})`;
+      const c = `rgb(${at({}, { own: i / 2, x: i / 2, y: 0.5 }).join()})`;
       if (on && glow.style.color !== c) glow.style.color = c;
       glow.style.opacity = on ? '' : 0;
     });
@@ -1204,6 +1277,7 @@ Scene.svg.onclick = (e) => {
 $('color').oninput = (e) => pickColor(e.target.value);
 $('brightness').oninput = (e) => changeTarget({ brightness: +e.target.value });
 $('speed').oninput = (e) => changeTarget({ speed: +e.target.value });
+$('intensity').oninput = (e) => changeTarget({ intensity: +e.target.value });
 $('targetOn').onchange = (e) => changeTarget({ on: e.target.checked });
 $('targetFollow').onclick = () => changeTarget(OWN);
 $('targetEdit').onclick = () => editGroup(group());
@@ -1331,7 +1405,7 @@ $('homeForm').onsubmit = async (e) => {
   button.disabled = false;
 };
 $('homeFind').oninput = buildHome;
-for (const [id, wish] of [['rgbGet', () => 'get'], ['rgbUse', () => ($('rgbUse').checked ? 'on' : 'off')]]) {
+for (const [id, wish] of [['rgbGet', () => 'get'], ['rgbUse', () => ($('rgbUse').checked ? 'on' : 'off')], ['rgbApart', () => ($('rgbApart').checked ? 'apart' : 'together')]]) {
   $(id).addEventListener(id === 'rgbGet' ? 'click' : 'change', async () => { try { data = await api('/api/openrgb', { do: wish() }); } catch (e) { data.openrgb.program.error = e.message; } render(); });
 }
 

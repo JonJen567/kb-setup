@@ -1,6 +1,6 @@
 # Makes release\KB.Setup.zip, which people install from, and release\update.json, which tells installed copies about it.
 #   release.ps1                                          the version as it is
-#   release.ps1 -Version 3.1.0 -Notes "What is new"      a new version
+#   release.ps1 -Version 1.1.0 -Notes "What is new"      a new version
 # Put both files on a GitHub release. The key signs them, see signing.ps1. It must never be published.
 param([string]$Version, [string]$Notes = '', [string]$Key = (Join-Path (Split-Path $PSScriptRoot) 'update-key.private'), [string[]]$Secrets = @())
 $ErrorActionPreference = 'Stop'
@@ -13,7 +13,7 @@ $app = Join-Path $stage 'app'
 $about = [IO.File]::ReadAllText("$root\Cargo.toml")
 $now = [regex]::Match($about, '(?m)^version = "(.+?)"').Groups[1].Value
 if ($Version -and $Version -ne $now) {
-    if ($Version -notmatch '^\d+\.\d+\.\d+$' -or [Version]$Version -le [Version]$now) { throw "The version must look like 3.1.0 and be higher than $now" }
+    if ($Version -notmatch '^\d+\.\d+\.\d+$' -or [Version]$Version -le [Version]$now) { throw "The version must look like 1.1.0 and be higher than $now" }
     [IO.File]::WriteAllText("$root\Cargo.toml", ([regex]'(?m)^version = ".+?"').Replace($about, "version = `"$Version`"", 1))
 } else { $Version = $now }
 $signer = Get-UpdateKey $Key "$root\update-key.public"

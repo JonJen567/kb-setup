@@ -33,6 +33,7 @@ const SAVES_ITSELF: u32 = 1 << 9; // mode flag
 const STEPS: f64 = 24.0; // different places across one device; more would only cost time
 const STEADY: u64 = 2000;
 const LARGEST: usize = 16 << 20; // no real message is longer
+const GAP: u64 = 40; // between two messages to one device, so that its parts travel together
 const GONE: &str = "Not found by OpenRGB";
 
 fn kind_of(number: u32) -> Option<&'static str> { 
@@ -60,7 +61,7 @@ pub fn mode_data(mode: &Mode, colors: &[Rgb]) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct Mode { pub index: u32, pub name: String, flags: u32, color_mode: u32, pub colors: usize, raw: Vec<u8> }
 #[derive(Debug)]
-pub struct Description { kind: u32, pub name: String, serial: String, location: String, active: i32, pub modes: Vec<Mode>, leds: usize, pub places: Vec<f64> }
+pub struct Description { kind: u32, pub name: String, serial: String, location: String, active: i32, pub modes: Vec<Mode>, leds: usize, pub places: Vec<f64>, pub zones: Vec<(String, usize)> } // a zone: its name and how many lights it has
 
 struct Parts<'a> { data: &'a [u8], at: usize }
 impl<'a> Parts<'a> {
@@ -102,9 +103,9 @@ pub fn parse(data: &[u8], protocol: u32) -> Res<Description> {
         modes.push(Mode { index, name, flags, color_mode, colors, raw: data[start..p.at].to_vec() });
     }
     // Where each light is across its device, 0 to 1.
-    let mut places = Vec::new();
+    let (mut places, mut zones) = (Vec::new(), Vec::new());
     for _ in 0..p.short()? {
-        p.text()?;
+        let zone = p.text()?;
         p.take(12)?; // type, least and most lights
         let count = p.long()? as usize;
         if count > 65535 { return Err("OpenRGB sent a message that makes no sense".into()); }
@@ -119,10 +120,11 @@ pub fn parse(data: &[u8], protocol: u32) -> Res<Description> {
             }
         }
         places.extend(xs);
+        zones.push((zone, count));
     }
     let leds = p.short()?;
     places.resize(leds, 0.5);
-    Ok(Description { kind, name, serial, location, active, modes, leds, places })
+    Ok(Description { kind, name, serial, location, active, modes, leds, places, zones })
 }
 
 /// The mode to show colours with, in the order OpenRGB itself prefers.
@@ -131,91 +133,151 @@ pub fn pick_mode(modes: &[Mode]) -> Option<&Mode> {
         && (m.color_mode == PER_LED || (m.color_mode == MODE_COLORS && m.colors > 0))))
 }
 
-/// The same device keeps its id, and so its own colour, as long as it keeps its name and serial number.
-fn id_of(c: &Description, taken: &HashSet<String>) -> String {
+/// Letters and numbers with a dash between the words.
+fn slug(words: &str, most: usize) -> String {
     let mut slug = String::new();
-    for ch in format!("{} {}", c.name, c.serial).to_lowercase().chars() {
+    for ch in words.to_lowercase().chars() {
         if ch.is_ascii_lowercase() || ch.is_ascii_digit() { slug.push(ch); } else if !slug.ends_with('-') { slug.push('-'); }
     }
     let slug = slug.trim_matches('-');
-    let base = format!("rgb-{}", &slug[..slug.len().min(50)]);
+    slug[..slug.len().min(most)].trim_end_matches('-').into()
+}
+fn free_id(base: String, taken: &HashSet<String>) -> String {
     let mut id = base.clone();
     for n in 2.. { if !taken.contains(&id) { break; } id = format!("{base}-{n}"); }
     id
 }
+/// The same device keeps its id, and so its own colour, as long as it keeps its name and serial number.
+fn id_of(c: &Description, taken: &HashSet<String>) -> String { free_id(format!("rgb-{}", slug(&format!("{} {}", c.name, c.serial), 50)), taken) }
 
-/// One OpenRGB device as it is now.
-struct Found {
+/// A piece of a device that is a light of its own: a fan, a strip, or all of it.
+#[derive(Debug, PartialEq)]
+pub struct Piece { pub name: String, pub leds: Vec<usize>, pub zone: Option<usize> } // none for what is the device itself
+
+/// Fans and strips on one controller are separate things in a room, so each becomes a light. Only for controllers, coolers,
+/// strips and cases, and only where every light can be set directly. Zones with a single light stay together.
+pub fn pieces(c: &Description, mode: &Mode) -> Vec<Piece> {
+    let whole = || vec![Piece { name: c.name.clone(), leds: (0..c.leds).collect(), zone: None }];
+    if !matches!(c.kind, 0 | 3 | 4 | 15) || !is_live(mode) || mode.color_mode != PER_LED { return whole(); }
+    let (mut parts, mut rest, mut at) = (Vec::<Piece>::new(), Vec::new(), 0);
+    for (n, (name, count)) in c.zones.iter().enumerate() {
+        let leds: Vec<usize> = (at..at + count).filter(|i| *i < c.leds).collect();
+        at += count;
+        if leds.len() < 2 { rest.extend(leds); continue; }
+        let mut name = if name.trim().is_empty() { format!("Part {}", n + 1) } else { name.trim().to_string() };
+        let same = c.zones[..n].iter().filter(|z| z.0.trim() == name && z.1 > 1).count();
+        if same > 0 { name = format!("{name} {}", same + 1); }
+        parts.push(Piece { name: if name.contains(&c.name) { name } else { format!("{name} \u{b7} {}", c.name) }, leds, zone: Some(n) });
+    }
+    rest.extend(at..c.leds); // lights that are in no zone
+    if !rest.is_empty() { parts.push(Piece { name: c.name.clone(), leds: rest, zone: None }); }
+    if parts.len() < 2 { whole() } else { parts }
+}
+
+// Modes other than Direct may be written to the device's memory each time, which wears it out.
+// There, only a colour that has stood still for a moment is sent, so moving effects leave such a device as it is.
+fn is_live(mode: &Mode) -> bool { mode.name == "Direct" && mode.flags & SAVES_ITSELF == 0 }
+
+/// One OpenRGB device as it is now, shared by its parts.
+struct Hub {
     ready: bool,
     number: u32,
     mode: Mode,
     before: Option<Mode>, // what it showed before this app, given back on release
-    map: Vec<usize>, // each light's place in the colours
     live: bool,
     entered: bool,
+    shown: bool,
+    all: Vec<Rgb>, // the colours of every light on it, as OpenRGB takes only all at once
+    dirty: bool,
+    at: u64,
+    active: HashSet<String>, // the parts that are showing something
+}
+/// One light in the room.
+struct Part {
+    id: String,
+    hub: Arc<Mutex<Hub>>,
+    map: Vec<(usize, usize)>, // which light on the device, and its place in the colours
     written: Option<Vec<Rgb>>,
     waiting: Option<(Vec<Rgb>, u64)>,
 }
+impl Part {
+    fn paint(&self, hub: &mut Hub, colors: &[Rgb]) { for (led, place) in &self.map { if let Some(c) = hub.all.get_mut(*led) { *c = colors.get(*place).copied().unwrap_or_default(); } } }
+}
 
 /// The same, in the form the engine drives.
-pub struct RgbDevice { found: Arc<Mutex<Found>>, link: Arc<Link> }
+pub struct RgbDevice { part: Arc<Mutex<Part>>, link: Arc<Link> }
 
-/// Takes a fresh description, at first and each time OpenRGB's list changes.
-fn describe(id: &str, number: u32, c: &Description, mode: &Mode, before: Option<Mode>) -> (Info, Found) {
+/// How a part joins the lights: `nth` of `of` parts.
+fn describe(id: &str, name: &str, c: &Description, live: bool, leds: &[usize], nth: usize, of: usize) -> (Info, Vec<(usize, usize)>) {
     let kind = kind_of(c.kind);
     let (from, to) = place_of(kind);
-    let steps: Vec<i64> = c.places.iter().map(|x| round(x.clamp(0.0, 1.0) * (STEPS - 1.0)) as i64).collect();
+    let steps: Vec<i64> = leds.iter().map(|i| round(c.places.get(*i).copied().unwrap_or(0.5).clamp(0.0, 1.0) * (STEPS - 1.0)) as i64).collect();
     let mut used = steps.clone();
     used.sort();
     used.dedup();
     let positions = if used.is_empty() { vec![(from + to) / 2.0] } else { used.iter().map(|s| from + (to - from) * *s as f64 / (STEPS - 1.0)).collect() };
-    // Modes other than Direct may be written to the device's memory each time, which wears it out.
-    // There, only a colour that has stood still for a moment is sent, so moving effects leave such a device as it is.
-    let live = mode.name == "Direct" && mode.flags & SAVES_ITSELF == 0;
-    let mut info = Info::new(id, &c.name, positions, 80, if live { 5000 } else { 500 });
+    let mut info = Info::new(id, name, positions, 80, if live { 5000 } else { 500 });
     info.kind = kind.map(str::to_string);
-    let before = before.or_else(|| usize::try_from(c.active).ok().and_then(|i| c.modes.get(i)).cloned());
-    let map = steps.iter().map(|s| used.iter().position(|u| u == s).unwrap_or(0)).collect();
-    (info, Found { ready: true, number, mode: mode.clone(), before, map, live, entered: false, written: None, waiting: None })
+    if of > 1 { info.depth_at = Some(0.3 + 0.4 * nth as f64 / (of - 1) as f64); } // behind each other on the map, not on one spot
+    (info, leds.iter().zip(&steps).map(|(led, s)| (*led, used.iter().position(|u| u == s).unwrap_or(0))).collect())
 }
 
 impl Device for RgbDevice {
     fn connect(&mut self) -> Res<()> {
-        let mut f = lock(&self.found);
-        if !f.ready { return Err(GONE.into()); }
-        f.written = None;
-        f.entered = false;
+        let mut part = lock(&self.part);
+        part.written = None;
+        let mut hub = lock(&part.hub);
+        if !hub.ready { return Err(GONE.into()); }
+        hub.active.insert(part.id.clone());
         Ok(())
     }
 
     fn send(&mut self, colors: &[Rgb]) -> Res<()> {
-        let mut f = lock(&self.found);
-        if !f.ready { return Err(GONE.into()); }
-        if !f.live {
-            if f.written.as_deref() == Some(colors) { return Ok(()); }
-            match &f.waiting {
-                Some((same, since)) if same == colors => if now() - since < STEADY { return Ok(()); },
-                _ => { f.waiting = Some((colors.to_vec(), now())); return Ok(()); }
+        let hub = {
+            let mut part = lock(&self.part);
+            let shared = part.hub.clone();
+            let mut hub = lock(&shared);
+            if !hub.ready { return Err(GONE.into()); }
+            if !hub.live {
+                if part.written.as_deref() == Some(colors) { return Ok(()); }
+                match &part.waiting {
+                    Some((same, since)) if same == colors => if now() - since < STEADY { return Ok(()); },
+                    _ => { part.waiting = Some((colors.to_vec(), now())); return Ok(()); }
+                }
+                self.link.send(hub.number, MODE, &mode_data(&hub.mode, if hub.mode.color_mode == MODE_COLORS { colors } else { &[] }));
             }
-            self.link.send(f.number, MODE, &mode_data(&f.mode, if f.mode.color_mode == MODE_COLORS { colors } else { &[] }));
+            part.paint(&mut hub, colors);
+            part.written = Some(colors.to_vec());
+            (hub.dirty, hub.shown) = (true, true);
+            drop(hub);
+            shared
+        };
+        // The parts of one device send at the same moment. The first waits for the others and takes them along.
+        let wait = { let hub = lock(&hub); if hub.active.len() > 1 { (hub.at + GAP).saturating_sub(now()) } else { 0 } };
+        if wait > 0 { sleep(wait.min(GAP)); }
+        let mut hub = lock(&hub);
+        if !hub.ready || !hub.dirty { return Ok(()); }
+        (hub.dirty, hub.at) = (false, now());
+        if hub.live && !hub.entered {
+            hub.entered = true;
+            self.link.send(hub.number, MODE, &mode_data(&hub.mode, &[]));
         }
-        if f.live && !f.entered {
-            f.entered = true;
-            self.link.send(f.number, MODE, &mode_data(&f.mode, &[]));
-        }
-        if f.mode.color_mode == PER_LED {
-            let all: Vec<Rgb> = f.map.iter().map(|i| colors.get(*i).copied().unwrap_or_default()).collect();
-            self.link.send(f.number, LEDS, &led_data(&all));
-        }
-        f.written = Some(colors.to_vec());
+        if hub.mode.color_mode == PER_LED { self.link.send(hub.number, LEDS, &led_data(&hub.all)); }
         Ok(())
     }
 
+    /// The last part to let go gives the device its own lighting back.
     fn release(&mut self) -> Res<()> {
-        let f = lock(&self.found);
-        if let (true, Some(before), Some(_)) = (f.ready, &f.before, &f.written) { self.link.send(f.number, MODE, &mode_data(before, &[])); }
+        let part = lock(&self.part);
+        let mut hub = lock(&part.hub);
+        hub.active.remove(&part.id);
+        if !hub.active.is_empty() || !hub.ready || !hub.shown { return Ok(()); }
+        hub.shown = false;
+        if let Some(before) = &hub.before { self.link.send(hub.number, MODE, &mode_data(before, &[])); }
         Ok(())
     }
+
+    fn close(&mut self) { let part = lock(&self.part); lock(&part.hub).active.remove(&part.id); }
 }
 
 /// The way out to the server, shared by all devices.
@@ -230,7 +292,7 @@ impl Link {
 
 type Add = Box<dyn Fn(Arc<Mutex<Info>>, Box<dyn Device>) + Send + Sync>;
 type Drop = Box<dyn Fn(&str) + Send + Sync>;
-type Known = (String, Arc<Mutex<Info>>, Arc<Mutex<Found>>);
+struct Known { id: String, base: String, info: Arc<Mutex<Info>>, part: Arc<Mutex<Part>> } // base: the id of the whole device
 
 pub struct OpenRgb {
     add: Add, // hands a new device to the engine
@@ -241,6 +303,9 @@ pub struct OpenRgb {
     connected: AtomicBool,
     skipped: Mutex<Vec<String>>, // names of devices without a usable mode
     stopped: AtomicBool,
+    together: AtomicBool, // every device one light, also those with several fans or strips
+    several: AtomicBool, // whether there is such a device
+    names: Mutex<Value>, // those someone gave, by id
 }
 
 /// Reading from the server, for one connection.
@@ -320,42 +385,75 @@ impl Session<'_> {
 
 impl OpenRgb {
     pub fn new(add: Add, drop: Drop, port: u16) -> OpenRgb {
-        OpenRgb { add, drop, port, link: Arc::default(), devices: Mutex::default(), connected: AtomicBool::new(false), skipped: Mutex::default(), stopped: AtomicBool::new(false) }
+        OpenRgb { add, drop, port, link: Arc::default(), devices: Mutex::default(), connected: AtomicBool::new(false), skipped: Mutex::default(), stopped: AtomicBool::new(false),
+            together: AtomicBool::new(false), several: AtomicBool::new(false), names: Mutex::new(json!({})) }
     }
+    /// Takes back what `saved` gave.
+    pub fn remember(&self, saved: &Value) {
+        self.together.store(saved["together"] == true, Ordering::Relaxed);
+        if saved["names"].is_object() { *lock(&self.names) = saved["names"].clone(); }
+    }
+    pub fn saved(&self, into: &mut Value) { into["together"] = self.together.load(Ordering::Relaxed).into(); into["names"] = lock(&self.names).clone(); }
+    /// One light for each device, or one for each fan and strip on it.
+    pub fn keep_together(&self, yes: bool) { if self.together.swap(yes, Ordering::Relaxed) != yes { CHANGES.fetch_add(1, Ordering::Relaxed); } }
+    pub fn rename(&self, id: &str, name: &str) { if id.starts_with("rgb-") { lock(&self.names)[id] = name.into(); } }
 
     pub fn connected(&self) -> bool { self.connected.load(Ordering::Relaxed) }
     /// How many devices it gives us.
-    pub fn count(&self) -> usize { lock(&self.devices).iter().filter(|(_, _, f)| lock(f).ready).count() }
-    pub fn snapshot(&self) -> Value { json!({ "connected": self.connected.load(Ordering::Relaxed), "skipped": *lock(&self.skipped) }) }
-    fn unready(&self) { for (_, _, found) in lock(&self.devices).iter() { lock(found).ready = false; } }
+    pub fn count(&self) -> usize { lock(&self.devices).iter().filter(|d| lock(&lock(&d.part).hub).ready).count() }
+    pub fn snapshot(&self) -> Value { json!({ "connected": self.connected.load(Ordering::Relaxed), "skipped": *lock(&self.skipped),
+        "several": self.several.load(Ordering::Relaxed), "together": self.together.load(Ordering::Relaxed) }) }
+    fn unready(&self) { for d in lock(&self.devices).iter() { lock(&lock(&d.part).hub).ready = false; } }
 
     fn take(&self, list: &[Description]) {
-        let mut taken = HashSet::new();
-        let mut skipped = Vec::new();
+        let (mut taken, mut bases) = (HashSet::new(), HashSet::new()); // the lights there are now, and the devices they are on
+        let (mut skipped, mut several) = (Vec::new(), false);
         let mut devices = lock(&self.devices);
         for (number, c) in list.iter().enumerate() {
             if is_ours(kind_of(c.kind), &c.name, &c.location) || c.leds == 0 { continue; }
             let Some(mode) = pick_mode(&c.modes) else { skipped.push(c.name.clone()); continue };
-            let id = id_of(c, &taken);
-            taken.insert(id.clone());
-            let known = devices.iter().find(|d| d.0 == id).cloned();
-            let before = known.as_ref().and_then(|d| lock(&d.2).before.clone());
-            let (info, found) = describe(&id, number as u32, c, mode, before);
-            if let Some((_, old_info, old_found)) = known {
-                *lock(&old_info) = info;
-                *lock(&old_found) = found;
-            } else {
-                let (info, found) = (Arc::new(Mutex::new(info)), Arc::new(Mutex::new(found)));
-                devices.push((id, info.clone(), found.clone()));
-                (self.add)(info, Box::new(RgbDevice { found, link: self.link.clone() }));
+            let base = id_of(c, &bases);
+            bases.insert(base.clone());
+            let mut parts = pieces(c, mode);
+            several |= parts.len() > 1;
+            if self.together.load(Ordering::Relaxed) && parts.len() > 1 { parts = vec![Piece { name: c.name.clone(), leds: (0..c.leds).collect(), zone: None }]; }
+            let of = parts.len();
+            // What the device showed before this app came is known from the first time.
+            let old = devices.iter().find(|d| d.base == base).map(|d| lock(&d.part).hub.clone());
+            let (mut before, mut shown) = (usize::try_from(c.active).ok().and_then(|i| c.modes.get(i)).cloned(), false);
+            if let Some(old) = old { let mut old = lock(&old); before = old.before.clone().or(before); shown = old.shown; old.ready = false; }
+            let live = is_live(mode);
+            let hub = Arc::new(Mutex::new(Hub { ready: true, number: number as u32, mode: mode.clone(), before, live, entered: false, shown, all: vec![Rgb::default(); c.leds], dirty: false, at: now(), active: HashSet::new() }));
+            for (nth, piece) in parts.iter().enumerate() {
+                // By the number of the zone, which stays the same when another strip is plugged in.
+                let id = piece.zone.map_or(base.clone(), |n| format!("{base}-z{n}"));
+                taken.insert(id.clone());
+                let name = lock(&self.names)[&id].as_str().unwrap_or(&piece.name).to_string();
+                let (mut info, map) = describe(&id, &name, c, live, &piece.leds, nth, of);
+                if id != base { info.part_of = Some(base.clone()); }
+                if let Some(known) = devices.iter().find(|d| d.id == id) {
+                    let mut part = lock(&known.part);
+                    if lock(&part.hub).active.contains(&id) { lock(&hub).active.insert(id.clone()); }
+                    let fits = part.written.as_ref().is_some_and(|w| w.len() == info.positions.len());
+                    (part.hub, part.map, part.waiting) = (hub.clone(), map, None);
+                    let colors = if live && fits { part.written.clone() } else { part.written = None; None };
+                    if let Some(colors) = colors { part.paint(&mut lock(&hub), &colors); } // it goes on with what it showed
+                    *lock(&known.info) = info;
+                } else {
+                    let (info, part) = (Arc::new(Mutex::new(info)), Arc::new(Mutex::new(Part { id: id.clone(), hub: hub.clone(), map, written: None, waiting: None })));
+                    devices.push(Known { id, base: base.clone(), info: info.clone(), part: part.clone() });
+                    (self.add)(info, Box::new(RgbDevice { part, link: self.link.clone() }));
+                }
             }
         }
-        devices.retain(|(id, _, _)| {
-            let stays = taken.contains(id) || !list.iter().any(|c| *id == id_of(c, &HashSet::new())); // unplugged ones may come back
-            if !stays { (self.drop)(id); } // this app drives it itself after all
+        bases.extend(list.iter().map(|c| id_of(c, &HashSet::new())));
+        devices.retain(|d| {
+            let stays = taken.contains(&d.id) || !bases.contains(&d.base); // unplugged ones may come back
+            if !stays { (self.drop)(&d.id); } // this app drives it itself after all, or it was divided in another way
             stays
         });
         *lock(&self.skipped) = skipped;
+        self.several.store(several, Ordering::Relaxed);
         self.connected.store(true, Ordering::Relaxed);
     }
 

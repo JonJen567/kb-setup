@@ -38,6 +38,93 @@ fn colours() {
 }
 
 #[test]
+fn intensity_makes_an_effect_calmer_or_stronger() {
+    let seen = color::Live { screen: Some(vec![[200.0, 100.0, 50.0]; 12]), movie: Some(vec![[40.0, 60.0, 120.0]; 12]), level: 0.0 };
+    let at = |effect: &str, intensity: Value, level: f64| {
+        let look = color::look(&Value::Null, &json!({ "color": "#ffffff", "effect": effect, "intensity": intensity, "palette": ["#ffffff", "#ffffff"] }));
+        color::color_at(&look, 0.4, 0.0, &color::Live { level, ..seen.clone() })
+    };
+    for effect in ["music", "screen", "movie"] { assert_eq!(at(effect, Value::Null, 0.5), at(effect, json!(50), 0.5)); }
+    assert_eq!(at("screen", json!(50), 0.0), [200.0, 100.0, 50.0]);
+    let (calm, strong) = (at("movie", json!(1), 0.0), at("movie", json!(100), 0.0));
+    let span = |c: color::Rgb| c.iter().cloned().fold(0.0, f64::max) - c.iter().cloned().fold(255.0, f64::min);
+    assert!(span(calm) < 40.0 && span(strong) > 120.0 && calm[2] > calm[0] && strong[2] > strong[0], "{calm:?} {strong:?}");
+    assert!(at("screen", json!(100), 0.0).iter().all(|c| (0.0..=255.0).contains(c)));
+    // Music: nearly still at 1, dark between the beats at 100.
+    assert!(at("music", json!(1), 0.0)[0] > 170.0 && at("music", json!(100), 0.0)[0] == 0.0 && at("music", json!(1), 1.0)[0] == 255.0);
+
+    let state = state::defaults();
+    let set = |v: Value| state::apply_patch(&state, &json!({ "intensity": v }));
+    assert_eq!(set(json!(80)).unwrap()["intensity"], 80);
+    assert!(set(json!(0)).is_err() && set(json!(101)).is_err());
+    // Scenes saved before there was an intensity still work, and leave it alone.
+    let old = json!({ "id": "a", "name": "Old", "look": { "color": "#112233", "brightness": 50, "effect": "movie", "speed": 40, "palette": ["#112233", "#445566"] }, "devices": {}, "hue": {} });
+    let mut new = old.clone();
+    (new["id"], new["look"]["intensity"]) = (json!("b"), json!(20));
+    let saved = state::apply_patch(&set(json!(80)).unwrap(), &json!({ "scenes": [old, new] })).unwrap();
+    assert_eq!(state::apply_scene(&saved, "a").unwrap()["intensity"], 80);
+    assert_eq!(state::apply_scene(&saved, "b").unwrap()["intensity"], 20);
+}
+
+/// Writes answers for the page's own copy of the maths to be compared with.
+#[test]
+#[ignore]
+fn intensity_answers() {
+    let columns: Vec<color::Rgb> = (0..12).map(|i| [(i * 23 % 256) as f64, (i * 71 % 256) as f64, (i * 151 % 256) as f64]).collect();
+    for effect in ["music", "screen"] { for intensity in [1, 20, 50, 77, 100] { for x in [0.0, 0.13, 0.5, 0.91] {
+        let look = json!({ "color": "#ff8040", "effect": effect, "speed": 40, "intensity": intensity, "palette": ["#ff5a1f", "#2d6bff"] });
+        let live = color::Live { screen: Some(columns.clone()), movie: None, level: 0.37 };
+        println!("CASE {}", json!({ "look": look, "x": x, "want": color::color_at(&color::look(&Value::Null, &look), x, 3.3, &live) }));
+    } } }
+}
+
+#[test]
+fn places_on_the_map() {
+    for c in cases("map") {
+        let positions: Vec<f64> = c["positions"].as_array().unwrap().iter().map(num).collect();
+        let spots = color::spots(&positions, num(&c["depth"]), &c["place"]);
+        check(json!(spots.iter().map(|s| json!([s.own, s.x, s.y])).collect::<Vec<_>>()), &c["spots"], 1e-9);
+        let (flow, look) = (c["flow"].as_str().unwrap(), color::look(&Value::Null, &c["look"]));
+        check(json!(spots.iter().map(|s| color::along(flow, s)).collect::<Vec<_>>()), &c["along"], 1e-9);
+        check(json!(spots.iter().map(|s| color::color_on_map(&look, s, flow, num(&c["t"]), &readings(&c["live"]))).collect::<Vec<_>>()), &c["colors"], 1.0);
+    }
+    let state = state::defaults();
+    let put = |state: &Value, place: Value| state::apply_patch(state, &json!({ "places": { "hue/a": place } }));
+    let moved = put(&state, json!({ "x": 0.2, "y": 1, "turn": 90, "other": 1 })).unwrap();
+    assert_eq!(moved["places"], json!({ "hue/a": { "x": 0.2, "y": 1, "turn": 90 } }));
+    assert_eq!(put(&moved, Value::Null).unwrap()["places"], json!({}));
+    for wrong in [json!({ "x": 2, "y": 0 }), json!({ "x": 0.5 }), json!({ "x": 0, "y": 0, "turn": 400 }), json!(3)] { assert!(put(&state, wrong).is_err()); }
+    assert!(state::apply_patch(&state, &json!({ "places": { "keyboard": { "x": 0, "y": 0 } } })).is_err());
+    assert!(state::apply_patch(&state, &json!({ "places": [] })).is_err() && state::apply_patch(&state, &json!({ "flow": "round" })).is_err());
+    let kept = state::apply_patch(&json!({ "scene": "ocean", "devices": {}, "hue": {} }), &json!({ "flow": "out", "places": {} })).unwrap();
+    assert_eq!((&kept["scene"], &kept["flow"]), (&json!("ocean"), &json!("out")));
+    // A lamp that was moved to the far right shows what is there.
+    let lamp = json!({ "id": "a", "color": true, "dimmable": true });
+    let mut room = json!({ "power": true, "effect": "wave", "brightness": 100, "speed": 40, "color": "#ffffff", "palette": [], "hue": {} });
+    let there = hue::target(&room, &lamp, 1.0, 5.0, &readings(&json!({ "level": 0 })), 1.0);
+    room["places"] = json!({ "hue/a": { "x": 1, "y": 0.5 } });
+    assert_eq!(hue::target(&room, &lamp, 0.1, 5.0, &readings(&json!({ "level": 0 })), 1.0), there);
+}
+
+#[test]
+fn it_fits_anyones_desk() {
+    let wish = json!({ "tower": false, "pc": "laptop", "keys": "small", "pad": "xbox", "gear": "white", "desk": "oak", "wall": "pink", "headset": "yes", "other": true });
+    assert_eq!(crate::server::picture_of(&wish), json!({ "tower": false, "pc": "laptop", "keys": "small", "pad": "xbox", "gear": "white", "desk": "oak" }));
+    for music in ["Spotify", "AppleMusic", "TIDAL", "Amazon Music", "chrome", "vlc"] { assert!(games::is_music(music), "{music}"); }
+    for other in ["Discord", "ms-teams", "game", "explorer", ""] { assert!(!games::is_music(other), "{other}"); }
+    for (game, kind) in [("Marvel Rivals", "multiplayer"), ("Tom Clancy's Rainbow Six Siege", "multiplayer"), ("The Witcher 3", "story"), ("Cyberpunk 2077", "story")] { assert_eq!(games::guess(game), kind, "{game}"); }
+}
+
+#[test]
+fn a_light_can_show_itself() {
+    let engine = engine::Engine::new(&json!({}), Default::default());
+    engine.blink("devices/keyboard");
+    let now = util::now();
+    assert_eq!(engine.blinking("devices/mouse", now), None);
+    assert_eq!([0, 800, 1500, 2300, 3000].map(|later| engine.blinking("devices/keyboard", now + later)), [Some(true), Some(false), Some(true), Some(false), None]);
+}
+
+#[test]
 fn screen_colours() {
     for c in cases("pictures") {
         let before: Vec<i32> = c["before"].as_array().unwrap().iter().map(|h| h.as_i64().unwrap() as i32).collect();
@@ -192,6 +279,104 @@ fn openrgb_devices_join_and_get_their_lighting_back() {
     rgb.stop();
 }
 
+/// A controller as OpenRGB describes it, in protocol 3, with a mode named Direct and one the device has of its own.
+fn controller(kind: u32, name: &str, zones: &[(&str, u32)], flags: u32) -> Vec<u8> {
+    let word = |v: u32| v.to_le_bytes().to_vec();
+    let short = |v: usize| (v as u16).to_le_bytes().to_vec();
+    let words = |s: &str| [short(s.len() + 1), s.as_bytes().to_vec(), vec![0]].concat();
+    let mut d = [word(kind), words(name), words("Maker"), words(""), words("1"), words("S1"), words("HID: x"), short(2), word(1)].concat();
+    for (mode, flags, color) in [("Direct", flags, 1), ("Rainbow", 0, 0)] { d.extend([words(mode), word(0), word(flags), vec![0; 36], word(color), short(0)].concat()); }
+    d.extend(short(zones.len()));
+    for (zone, count) in zones { d.extend([words(zone), word(1), word(0), word(60), word(*count), short(0)].concat()); }
+    let leds: u32 = zones.iter().map(|z| z.1).sum();
+    d.extend(short(leds as usize));
+    for _ in 0..leds { d.extend([words("LED"), word(0)].concat()); }
+    d.extend([short(leds as usize), vec![0; 4 * leds as usize]].concat());
+    [word(d.len() as u32 + 4), d].concat()
+}
+
+#[test]
+fn fans_and_strips_become_lights_of_their_own() {
+    let split = |kind, zones: &[(&str, u32)], flags| {
+        let d = openrgb::parse(&controller(kind, "Hub", zones, flags), 3).unwrap();
+        let mode = openrgb::pick_mode(&d.modes).unwrap();
+        openrgb::pieces(&d, mode).into_iter().map(|p| format!("{} {:?} {:?}", p.name, p.zone, p.leds)).collect::<Vec<_>>()
+    };
+    assert_eq!(split(3, &[("Fan 1", 2), ("Fan 2", 3)], 32), ["Fan 1 \u{b7} Hub Some(0) [0, 1]", "Fan 2 \u{b7} Hub Some(1) [2, 3, 4]"]);
+    // Nothing connected to the first header, and two single lights that belong to the board itself.
+    assert_eq!(split(0, &[("Header", 0), ("Logo", 1), ("Header", 2), ("Back", 1), ("", 2)], 32),
+        ["Header \u{b7} Hub Some(2) [1, 2]", "Part 5 \u{b7} Hub Some(4) [4, 5]", "Hub None [0, 3]"]);
+    assert_eq!(split(4, &[("Channel", 2), ("Channel", 2)], 32), ["Channel \u{b7} Hub Some(0) [0, 1]", "Channel 2 \u{b7} Hub Some(1) [2, 3]"]);
+    assert_eq!(split(3, &[("Fan 1", 2), ("", 0)], 32), ["Hub None [0, 1]"]); // only one
+    assert_eq!(split(5, &[("Keys", 2), ("Edge", 2)], 32), ["Hub None [0, 1, 2, 3]"]); // a keyboard is one thing
+    assert_eq!(split(3, &[("Fan 1", 2), ("Fan 2", 2)], 32 | 1 << 9), ["Hub None [0, 1, 2, 3]"]); // saved in the device each time
+
+    // What the whole had goes to its parts, once.
+    let state = json!({ "devices": { "rgb-hub": { "color": "#112233" } }, "places": { "devices/rgb-hub": { "x": 0.2, "y": 0.3 } }, "groups": [{ "lights": ["devices/rgb-hub"] }, { "lights": ["hue/1"] }], "scenes": [{ "devices": { "rgb-hub": { "on": false } } }, { "devices": {} }] });
+    let next = state::inherit(&state, "rgb-hub", "rgb-hub-z0");
+    assert_eq!(next["devices"]["rgb-hub-z0"], state["devices"]["rgb-hub"]);
+    assert_eq!(next["places"]["devices/rgb-hub-z0"], state["places"]["devices/rgb-hub"]);
+    assert_eq!(next["groups"], json!([{ "lights": ["devices/rgb-hub", "devices/rgb-hub-z0"] }, { "lights": ["hue/1"] }]));
+    assert_eq!(next["scenes"], json!([{ "devices": { "rgb-hub": { "on": false }, "rgb-hub-z0": { "on": false } } }, { "devices": {} }]));
+    let mut later = next.clone();
+    later["groups"][0]["lights"] = json!(["devices/rgb-hub"]);
+    assert_eq!(state::inherit(&later, "rgb-hub", "rgb-hub-z0"), later);
+    let plain = state::inherit(&state::defaults(), "rgb-hub", "rgb-hub-z0");
+    assert_eq!((&plain["devices"], &plain["places"]), (&json!({ "rgb-hub-z0": {} }), &json!({})));
+}
+
+/// The whole way: two fans with a colour each travel in one message, are put together and taken apart, and get their own lighting back.
+#[test]
+fn fans_on_one_controller_show_their_own_colours() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let seen: Arc<Mutex<Vec<(u32, Vec<u8>)>>> = Arc::default();
+    let log = seen.clone();
+    let device = controller(3, "Hub", &[("Fan 1", 2), ("Fan 2", 2)], 32);
+    util::spawn(move || {
+        let (mut s, _) = server.accept().unwrap();
+        loop {
+            let mut head = [0u8; 16];
+            if s.read_exact(&mut head).is_err() { return; }
+            let word = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap());
+            let mut data = vec![0u8; word(12) as usize];
+            s.read_exact(&mut data).unwrap();
+            let reply: Option<Vec<u8>> = match word(8) { 40 => Some(vec![3, 0, 0, 0]), 0 => Some(vec![1, 0, 0, 0]), 1 => Some(device.clone()), _ => None };
+            if let Some(reply) = reply { s.write_all(&openrgb::packet(word(4), word(8), &reply)).unwrap(); } else { util::lock(&log).push((word(8), data)); }
+        }
+    });
+    let engine = engine::Engine::new(&json!({ "effect": "static", "color": "#ff0000", "brightness": 100, "devices": { "rgb-hub-s1-z1": { "color": "#0000ff", "effect": "static" } } }), Arc::default());
+    let (adding, dropping) = (engine.clone(), engine.clone());
+    let rgb = Arc::new(openrgb::OpenRgb::new(Box::new(move |i, d| adding.add(i, d)), Box::new(move |id| dropping.remove(id)), port));
+    rgb.remember(&json!({ "names": { "rgb-hub-s1-z1": "Back fan" } }));
+    let running = rgb.clone();
+    util::spawn(move || running.run());
+    let wait = |why: &str, what: &dyn Fn() -> bool| { for _ in 0..500 { if what() { return; } util::sleep(20); } panic!("waited too long: {why}"); };
+    let last = || util::lock(&seen).iter().rev().find(|s| s.0 == 1050).map(|s| s.1[6..].to_vec());
+    let (red, blue) = ([255u8, 0, 0, 0], [0u8, 0, 255, 0]);
+    let apart = [red, red, blue, blue].concat();
+    wait("both fans", &|| last().as_ref() == Some(&apart));
+    assert_eq!(engine.ids(), ["rgb-hub-s1-z0", "rgb-hub-s1-z1"]);
+    let names = || engine.entries().iter().map(|e| util::lock(&e.info).name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(), ["Fan 1 \u{b7} Hub", "Back fan"]);
+    assert_eq!((rgb.snapshot()["several"].clone(), rgb.count()), (json!(true), 2));
+    rgb.keep_together(true);
+    wait("together", &|| engine.ids() == ["rgb-hub-s1"] && last() == Some(red.repeat(4)));
+    rgb.keep_together(false);
+    wait("apart again", &|| engine.ids().len() == 2 && last().as_ref() == Some(&apart));
+    util::sleep(700);
+    assert_eq!(last(), Some(apart), "and it stays so");
+    let rainbow = || util::lock(&seen).iter().filter(|s| s.0 == 1101 && s.1.windows(7).any(|w| w == b"Rainbow")).count();
+    assert_eq!(rainbow(), 0, "its own lighting does not come back in between");
+    engine.stop();
+    wait("its own lighting", &|| rainbow() == 1);
+    util::sleep(200);
+    assert_eq!((rainbow(), util::lock(&seen).last().unwrap().0), (1, 1101), "once, and last");
+    rgb.stop();
+}
+
 #[test]
 fn view_keeps_only_what_fits() {
     let good = json!({ "theme": "Frost", "menu": "top", "away": ["games"], "hidden": ["scenes"], "cards": { "own.left": ["volume", "fan"] }, "columns": { "lights": "one" } });
@@ -201,7 +386,7 @@ fn view_keeps_only_what_fits() {
     assert_eq!(crate::server::view_of(&json!(null)), json!({}));
     // The window wears the colour the page has in each theme.
     let css = include_str!("../public/style.css");
-    for name in ["Midnight", "Black", "Graphite", "Ocean", "Forest", "Plum", "Ember", "Frost", "Sand", "Synthwave", "Neon", "Aurora", "Sunset", "Galaxy", "Matrix", "Crimson", "Royal", "Arctic", "Coffee", "Sakura", "Mint", "Lavender"] {
+    for name in ["Midnight", "Black", "Graphite", "Ocean", "Forest", "Plum", "Ember", "Frost", "Sand", "Synthwave", "Neon", "Aurora", "Sunset", "Galaxy", "Matrix", "Crimson", "Royal", "Arctic", "Coffee", "Onyx", "Pearl", "Sakura", "Mint", "Lavender"] {
         let start = css.find(&format!("[data-theme={name}] {{ --bg: #")).expect(name);
         let hex = css[start..].split('#').nth(1).unwrap().split(';').next().unwrap();
         let full: String = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect() } else { hex.into() };

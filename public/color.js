@@ -6,6 +6,7 @@
   const USES_PALETTE = ['blend', 'music'];
   const FOLLOWS_SCREEN = ['screen', 'movie'];
   const USES_SPEED = ['breathe', 'cycle', 'wave', 'blend', 'music'];
+  const USES_INTENSITY = ['music', 'screen', 'movie'];
 
   function hexToRgb(hex) {
     const n = parseInt(hex.slice(1), 16);
@@ -62,20 +63,38 @@
       brightness: own.brightness || state.brightness,
       effect: own.effect || (own.color ? 'static' : state.effect),
       speed: own.speed || state.speed,
+      intensity: own.intensity || state.intensity,
       palette: own.palette || state.palette,
     };
   }
 
+  // The picture's colour, made stronger or calmer: 50 leaves it as it is.
+  function intense(rgb, intensity) {
+    const k = (intensity - 50) / 50;
+    if (!k) return rgb.map(Math.round);
+    const grey = (rgb[0] + rgb[1] + rgb[2]) / 3;
+    const rich = rgb.map((c) => Math.max(0, grey + (c - grey) * (1 + k * (k > 0 ? 0.8 : 0.6))) * (1 + 0.5 * k));
+    const over = Math.max(255, ...rich) / 255; // all three together, so the colour stays the same one
+    return rich.map((c) => Math.round(c / over));
+  }
+
+  // How bright Music is at a sound level. A low intensity only sways, a high one goes dark between the beats.
+  function beat(level, intensity) {
+    const k = (intensity - 50) / 50;
+    const least = k < 0 ? 0.08 - 0.62 * k : 0.08 * (1 - k);
+    return least + (1 - least) * Math.min(1, level * (1 + 0.5 * Math.max(0, k)));
+  }
+
   // Colour at position x (0 = left of the desk, 1 = right) and time t in seconds.
   // `live` carries { screen, movie, level } for the effects that follow the PC.
-  function colorAt({ color, effect, speed, palette }, x, t, live = {}) {
+  function colorAt({ color, effect, speed, intensity = 50, palette }, x, t, live = {}) {
     const phase = t / period(speed);
     const base = hexToRgb(color);
     switch (effect) {
       case 'cycle': return hueToRgb(phase);
       case 'wave': return hueToRgb(phase - x);
       case 'blend': return paletteAt(palette, phase / 2 - x * 0.7);
-      case 'music': return scale(paletteAt(palette, phase / 2 - x * 0.7), 0.08 + 0.92 * (live.level || 0));
+      case 'music': return scale(paletteAt(palette, phase / 2 - x * 0.7), beat(live.level || 0, intensity));
       case 'breathe': return scale(base, 0.12 + 0.88 * (0.5 + 0.5 * Math.cos(2 * Math.PI * phase)));
       case 'candle': {
         const f = flicker(x, t);
@@ -87,10 +106,42 @@
         if (!columns) return scale(base, 0.3);
         const p = Math.min(1, Math.max(0, x)) * (columns.length - 1);
         const i = Math.min(columns.length - 2, Math.floor(p));
-        return mix(columns[i], columns[i + 1], p - i);
+        const k = p - i;
+        return intense(columns[i].map((c, n) => c + (columns[i + 1][n] - c) * k), intensity);
       }
       default: return base;
     }
+  }
+
+  // Where a light's points are on the map: 0,0 is far to the left and 1,1 near to the right, and it is twice as wide as
+  // deep. `positions` are their standard places and `depth` how near they are; `place` is where its owner put the light.
+  function spots(positions, depth, place) {
+    const from = Math.min(...positions);
+    const span = Math.max(...positions) - from;
+    if (!place) return positions.map((p) => ({ own: p, x: p, y: depth }));
+    const { x, y, width = span, turn = 0 } = place;
+    const angle = turn * Math.PI / 180;
+    return positions.map((p) => {
+      const k = span > 0 ? ((p - from) / span - 0.5) * width : 0;
+      return { own: p, x: x + k * Math.cos(angle), y: y + k * Math.sin(angle) * 2 };
+    });
+  }
+
+  // How far along the effect's way a spot is.
+  function along(flow, { x, y }) {
+    switch (flow) {
+      case 'left': return 1 - x;
+      case 'up': return 1 - y;
+      case 'down': return y;
+      case 'out': return Math.hypot(x - 0.5, (y - 0.5) / 2) / Math.hypot(0.5, 0.25);
+      default: return x;
+    }
+  }
+
+  // Colour of one spot. The screen's colours always lie from left to right, and a candle flickers on its own wherever it stands.
+  function colorOnMap(look, spot, flow, t, live) {
+    const x = look.effect === 'candle' ? spot.own : FOLLOWS_SCREEN.includes(look.effect) ? spot.x : along(flow, spot);
+    return colorAt(look, x, t, live);
   }
 
   // Screen averages come out dull and dark: lift the colour away from grey and brighten it.
@@ -121,8 +172,8 @@
   }
 
   const api = {
-    EFFECTS, USES_COLOR, USES_PALETTE, USES_SPEED, FOLLOWS_SCREEN, hexToRgb, hueToRgb, hsToHex, hexToHs, period, paletteAt,
-    look, colorAt, scale, mix, vivid, rgbToHue,
+    EFFECTS, USES_COLOR, USES_PALETTE, USES_SPEED, USES_INTENSITY, FOLLOWS_SCREEN, hexToRgb, hueToRgb, hsToHex, hexToHs, period, paletteAt,
+    look, colorAt, spots, along, colorOnMap, scale, mix, vivid, rgbToHue,
   };
   if (typeof module !== 'undefined') module.exports = api; else root.Color = api;
 })(this);

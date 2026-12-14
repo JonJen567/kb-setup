@@ -3,6 +3,7 @@
 //! "VENTO Expert (Duo) W Smart House v.1" and the pyEcovent and Homey "Blauberg Vento" projects.
 //!   to the fan:    "mobile", command, value, CR LF
 //!   from the fan:  "master", then pairs of field number and value
+use crate::search::{fan_addresses, Patience};
 use crate::state::whole;
 use crate::util::{is_ipv4, lock, now, sleep, text, Res};
 use serde_json::{json, Map, Value};
@@ -141,13 +142,39 @@ impl Fan {
         *lock(&self.seen) = (None, None);
     }
 
+    /// The fan has a new address when the router gave it one. It says nothing that tells one fan from another, so only a
+    /// single one is taken for it.
+    fn find_again(&self, found: &[String]) -> bool {
+        let old = lock(&self.ip).clone();
+        matches!(found, [ip] if *ip != old && !old.is_empty() && self.connect(ip).is_ok())
+    }
+
     pub fn run(&self) {
+        let (mut silent, mut patience) = (0, Patience::default());
         loop {
             if !lock(&self.ip).is_empty() {
-                let _turn = lock(&self.turn);
-                let _ = self.read();
+                let answers = { let _turn = lock(&self.turn); self.read().is_ok() };
+                silent = if answers { 0 } else { silent + 1 };
+                if answers { patience = Patience::default(); } else if silent >= 3 && patience.is_up(now()) && self.find_again(&fan_addresses()) { crate::app::save(); }
             }
             sleep(POLL);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_is_found_at_a_new_address() {
+        let there = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = there.local_addr().unwrap().port();
+        std::thread::spawn(move || { let mut b = [0u8; 64]; while let Ok((_, who)) = there.recv_from(&mut b) { let _ = there.send_to(b"master\x03\x01\x04\x02", who); } });
+        let fan = Fan::new("127.0.0.9", port);
+        assert!(!fan.find_again(&[]) && !fan.find_again(&["127.0.0.1".into(), "127.0.0.2".into()]), "with two, it could be the wrong one");
+        assert!(fan.find_again(&["127.0.0.1".into()]) && *lock(&fan.ip) == "127.0.0.1");
+        fan.forget();
+        assert!(!fan.find_again(&["127.0.0.1".into()]), "one that was removed stays away");
     }
 }
