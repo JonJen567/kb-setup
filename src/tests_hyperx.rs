@@ -1,0 +1,107 @@
+//! HyperX keyboards: what each model is sent, and who drives it.
+use crate::devfile::{build, Kind, Part};
+use crate::devices::LAST;
+use crate::hyperx::{self, Model, MODELS};
+use crate::openrgb::{allowed, Program};
+use serde_json::json;
+
+fn named(name: &str) -> &'static Model { MODELS.iter().find(|m| m.name == name).unwrap() }
+/// What goes out when each light shows its own number: red n, green 100 and blue 200.
+fn numbered(name: &str) -> Vec<Vec<u8>> {
+    let m = named(name);
+    let lights: Vec<Option<usize>> = m.columns().iter().enumerate().map(|(n, c)| c.map(|_| n)).collect();
+    let colours: Vec<[u8; 3]> = (0..lights.len()).map(|n| [n as u8, 100, 200]).collect();
+    m.messages(&lights).iter().map(|m| build(m, &colours, 0, 255)).collect()
+}
+
+#[test]
+fn every_light_has_a_place() {
+    for (name, lights, unused) in [("HyperX Alloy Origins", 126, 19), ("HyperX Alloy Origins Core", 94, 4), ("HyperX Alloy Origins 60", 71, 8), ("HyperX Alloy Origins 65", 77, 8), ("HyperX Alloy Elite 2", 144, 16),
+        ("HyperX Alloy Elite RGB", 128, 0), ("HyperX Alloy FPS RGB", 106, 0), ("HyperX Origins 2 65", 74, 4), ("HyperX Eve 1800", 10, 0)] {
+        let m = named(name);
+        let columns = m.columns();
+        let words: Vec<&str> = m.words().collect();
+        assert_eq!((columns.len(), columns.iter().filter(|c| c.is_none()).count()), (lights, unused), "{name}");
+        for (word, column) in words.iter().zip(&columns) { assert_eq!(column.is_none(), *word == "-", "{name}: {word}"); } // a wrong name would leave a key dark
+        let (places, messages) = m.plan();
+        assert!(places.len() >= 10 && places.len() <= LAST + 1 && places.is_sorted_by(|a, b| a < b) && places.iter().all(|p| (0.1..=0.6).contains(p)), "{name}: {places:?}");
+        let used: std::collections::HashSet<usize> = messages.iter().flat_map(|m| &m.parts).filter_map(|p| match p { Part::Red(s) => Some(*s), _ => None }).collect();
+        assert_eq!(used.len(), places.len(), "{name}");
+        let info = m.info("dev-1");
+        assert!(info.kind.as_deref() == Some("keyboard") && info.keep_alive >= 50 && info.positions == places);
+    }
+    let all: Vec<_> = MODELS.iter().flat_map(|m| m.ids).collect();
+    assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len());
+    for (vid, pid) in all { assert!(!crate::devices::own_driver(&format!("vid_{vid:04x}&pid_{pid:04x}"))); }
+}
+
+#[test]
+fn what_each_model_is_sent() {
+    // One that begins, then 16 lights in each.
+    let sent = numbered("HyperX Alloy Origins");
+    assert_eq!((sent.len(), sent[0][..11].to_vec()), (10, vec![0, 4, 0xf2, 0, 0, 0, 0, 0, 0, 9, 0]));
+    assert!(sent.iter().all(|m| m.len() == 65 && m[0] == 0) && named("HyperX Alloy Origins").plan().1.iter().all(|m| m.kind == Kind::Feature));
+    assert_eq!(sent[1][1..9], [0x81, 0, 100, 200, 0x81, 1, 100, 200]); // Escape, Backquote
+    assert_eq!(sent[2][29..33], [0x81, 0, 0, 0]); // 23 is no light
+    assert_eq!(sent[8][49..61], [0x81, 0, 0, 0, 0x81, 125, 100, 200, 0, 0, 0, 0]); // NumpadEnter is the last
+    assert_eq!(sent[9][..9], [0, 0x81, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!((numbered("HyperX Alloy Origins 60").len(), numbered("HyperX Alloy Origins 60")[0][9], numbered("HyperX Alloy Elite 2").len(), numbered("HyperX Alloy Elite 2")[0][9]), (6, 5, 10, 0));
+
+    // Greens, reds and blues in one long row.
+    let sent = numbered("HyperX Alloy Origins Core");
+    assert_eq!(sent.iter().map(|m| m[..5].to_vec()).collect::<Vec<_>>(), (0..7).map(|n| vec![0, 0xa2, n, 0, if n < 6 { 60 } else { 20 }]).collect::<Vec<_>>());
+    let row: Vec<u8> = sent.iter().flat_map(|m| m[5..5 + m[4] as usize].to_vec()).collect();
+    assert_eq!((row.len(), [row[5], row[21], row[37]], [row[8], row[24], row[40]]), (380, [100, 5, 200], [100, 6, 200]));
+    assert_eq!([row[48 * 7 + 8 + 2], row[48 * 7 + 8 + 18], row[48 * 7 + 8 + 34]], [100, 92, 200]); // ArrowRight
+    assert_eq!([row[48 * 3 + 8 + 2], row[48 * 3 + 8 + 18]], [0, 0]); // 44 is no light
+
+    // 20 lights in each.
+    let sent = numbered("HyperX Origins 2 65");
+    assert_eq!((sent.len(), sent[0][..4].to_vec(), sent[2][..8].to_vec()), (5, vec![0x44, 1, 4, 0], vec![0x44, 2, 1, 0, 20, 100, 200, 21]));
+    assert_eq!((sent[4][4 + 13 * 3..4 + 14 * 3].to_vec(), sent[4][4 + 14 * 3..].iter().all(|b| *b == 0)), (vec![73, 100, 200], true));
+    assert_eq!(numbered("HyperX Eve 1800").len(), 2);
+
+    // One for each colour.
+    let sent = numbered("HyperX Alloy FPS RGB");
+    assert_eq!(sent.iter().map(|m| (m.len(), m[..4].to_vec())).collect::<Vec<_>>(), (1..4).map(|n| (264, vec![7, 0x16, n, 0xa0])).collect::<Vec<_>>());
+    assert_eq!((sent[0][8], sent[0][9], sent[0][0x95], sent[1][0x95], sent[2][0x95], sent[0][0x1f]), (0, 1, 105, 100, 200, 0));
+    let sent = numbered("HyperX Alloy Elite RGB");
+    assert_eq!((sent.len(), sent[3][..4].to_vec(), sent[3][0x08], sent[3][0x29], sent[3][0x39], sent[3][0x12]), (4, vec![7, 0x16, 4, 0xa0], 106, 100, 200, 127));
+    assert_eq!(sent[3].iter().filter(|b| **b == 200).count(), 22); // no two lights on one spot
+}
+
+#[test]
+fn who_drives_a_hyperx() {
+    let (connected, coming) = (true, true);
+    assert!(hyperx::ours(false, connected, coming, 10_000) && hyperx::ours(false, !connected, coming, 60_000) && hyperx::ours(true, !connected, !coming, 8_000));
+    assert!(!hyperx::ours(true, connected, !coming, 1_000_000), "another OpenRGB has it");
+    assert!(!hyperx::ours(false, connected, coming, 5_000) && !hyperx::ours(false, !connected, coming, 59_000) && !hyperx::ours(false, !connected, !coming, 7_000), "too early to know");
+    assert!(!crate::devices::is_ours(Some("keyboard"), "HyperX Alloy Origins", r"HID: \\?\hid#vid_0951&pid_16e5&mi_03"), "what another OpenRGB has, it keeps");
+    assert!(hyperx::at(r"HID: \\?\HID#VID_03F0&PID_0591&MI_03") && !hyperx::at(r"HID: \\?\hid#vid_046d&pid_c33f&mi_01"));
+    assert!(hyperx::model(0x0951, 0x16e5).is_some() && hyperx::model(0x046d, 0xc33f).is_none());
+}
+
+#[test]
+fn openrgb_is_told_to_leave_them() {
+    let may = hyperx::in_openrgb();
+    assert!(may.len() == 2 * MODELS.len() && may.contains(&("HyperX Alloy Origins (HP)".into(), false)));
+    let old = json!({ "Detectors": { "detectors": { "Corsair K70": true, "HyperX Alloy Origins": true }, "hid_safe_mode": true }, "Server": { "default_port": 6742 } });
+    let new = allowed(old, &may);
+    assert_eq!((&new["Detectors"]["detectors"]["HyperX Alloy Origins"], &new["Detectors"]["detectors"]["Corsair K70"]), (&json!(false), &json!(true)));
+    assert_eq!((&new["Detectors"]["hid_safe_mode"], &new["Server"]["default_port"]), (&json!(true), &json!(6742)));
+    for broken in [json!(null), json!([1]), json!({ "Detectors": 4 }), json!({ "Detectors": { "detectors": [] } })] { assert_eq!(allowed(broken, &may)["Detectors"]["detectors"]["HyperX Alloy Origins Core"], false); }
+
+    // In a folder of its own, and what OpenRGB adds there stays.
+    let root = std::env::temp_dir().join(format!("kbsetup-hyperx-{}", std::process::id()));
+    let program = Program::new(&root, &json!({}));
+    let file = program.settings(&may).unwrap().join("OpenRGB.json");
+    let read = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap();
+    assert!(file.starts_with(root.join("openrgb")) && read()["Detectors"]["detectors"]["HyperX Alloy Origins"] == false);
+    let mut more = read();
+    more["Server"]["test"] = 5.into();
+    std::fs::write(&file, more.to_string()).unwrap();
+    program.settings(&[("HyperX Alloy Origins".into(), true)]).unwrap();
+    assert!(read()["Server"]["test"] == 5 && read()["Detectors"]["detectors"]["HyperX Alloy Origins"] == true);
+    assert!(!program.coming(), "there is no OpenRGB in it");
+    std::fs::remove_dir_all(&root).unwrap();
+}

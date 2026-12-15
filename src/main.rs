@@ -18,6 +18,7 @@ mod fan;
 mod games;
 mod home;
 mod hue;
+mod hyperx;
 mod lamps;
 mod learn;
 mod live;
@@ -40,6 +41,8 @@ mod tests;
 mod tests_net;
 #[cfg(test)]
 mod tests_devfile;
+#[cfg(test)]
+mod tests_hyperx;
 mod update;
 mod util;
 mod web;

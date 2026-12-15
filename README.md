@@ -24,7 +24,7 @@ One small Windows program instead of five: lights, sound, game modes, storage an
 
 | | Works with |
 |---|---|
-| Keyboards and mice | Logitech (HID++), and many other brands through [OpenRGB](https://openrgb.org) |
+| Keyboards and mice | Logitech (HID++), HyperX keyboards (Alloy Origins, Origins Core, 60 and 65, Origins 2 65, Alloy Elite RGB and Elite 2, Alloy FPS RGB, Eve 1800), and many other brands through [OpenRGB](https://openrgb.org) |
 | Mousepads, headsets, fans, strips, memory, graphics cards, motherboards | Razer Goliathus, and Corsair, Razer, ASUS, MSI, Gigabyte, SteelSeries, HyperX and more through OpenRGB |
 | Lamps | Philips Hue, WLED, Govee, Nanoleaf, LIFX |
 | Controllers | DualSense, DualSense Edge, DualShock 4 |
@@ -47,7 +47,7 @@ It needs 64-bit Windows 11 and no administrator rights. Windows 10 may work, but
 
 Fans and strips on the same controller each become a light of their own when OpenRGB knows them apart. A switch on the Setup page makes them one light again. The OpenRGB that KB.Setup starts has no administrator rights and reaches what is connected by USB. Memory, graphics cards and many motherboards show up when you start OpenRGB yourself as administrator.
 
-If iCUE, Synapse, G HUB or Armoury Crate also controls the lights, close it. Two programs at once fight over them.
+If iCUE, Synapse, G HUB, Armoury Crate or NGENUITY also controls the lights, close it. Two programs at once fight over them. The same goes for a HyperX keyboard and an OpenRGB that you started yourself: OpenRGB then keeps the keyboard. Close it, or switch the keyboard off under its supported devices, and KB.Setup lights it by itself.
 
 ## Privacy
 

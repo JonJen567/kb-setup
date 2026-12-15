@@ -467,6 +467,7 @@ fn watch_desk() {
         if a.engine.has(&file.id()) || crate::learn::busy_with(&file.id()) { continue; }
         a.engine.add(Arc::new(Mutex::new(crate::devfile::FileDevice::info(&file))), Box::new(crate::devfile::FileDevice::new(file)));
     }
+    crate::hyperx::watch(&a.engine, a.openrgb.connected(), a.rgb_program.coming(), a.openrgb.calm());
 }
 
 /// Runs until asked to stop. Without devices, nothing on the desk, in the room or on the keyboard is touched.

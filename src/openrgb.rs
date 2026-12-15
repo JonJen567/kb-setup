@@ -12,7 +12,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -226,7 +226,7 @@ impl Part {
 }
 
 /// The same, in the form the engine drives.
-pub struct RgbDevice { part: Arc<Mutex<Part>>, link: Arc<Link>, still: bool }
+pub struct RgbDevice { part: Arc<Mutex<Part>>, link: Arc<Link>, still: bool, hyperx: bool } // hyperx: a keyboard that KB.Setup could drive without OpenRGB
 
 /// How a part joins the lights: `nth` of `of` parts.
 fn describe(id: &str, name: &str, c: &Description, live: bool, leds: &[usize], nth: usize, of: usize) -> (Info, Vec<(usize, usize)>) {
@@ -245,6 +245,7 @@ fn describe(id: &str, name: &str, c: &Description, live: bool, leds: &[usize], n
 
 impl Device for RgbDevice {
     fn holds(&mut self, still: bool) { self.still = still; }
+    fn doubt(&self) -> &'static str { if self.hyperx { "If it stays dark, close OpenRGB: KB.Setup can light this keyboard by itself" } else { "" } }
     fn connect(&mut self) -> Res<()> {
         let mut part = lock(&self.part);
         part.written = None;
@@ -331,6 +332,7 @@ pub struct OpenRgb {
     names: Mutex<Value>, // those someone gave, by id
     connectors: Mutex<Vec<Connector>>,
     fresh: AtomicBool, // false while the numbers of the devices may have changed
+    changed: AtomicU64, // when the list was read last, or the connection was lost
 }
 
 /// Reading from the server, for one connection.
@@ -411,7 +413,7 @@ impl Session<'_> {
 impl OpenRgb {
     pub fn new(add: Add, drop: Drop, port: u16) -> OpenRgb {
         OpenRgb { add, drop, port, link: Arc::default(), devices: Mutex::default(), connected: AtomicBool::new(false), skipped: Mutex::default(), stopped: AtomicBool::new(false),
-            together: AtomicBool::new(false), several: AtomicBool::new(false), names: Mutex::new(json!({})), connectors: Mutex::default(), fresh: AtomicBool::new(false) }
+            together: AtomicBool::new(false), several: AtomicBool::new(false), names: Mutex::new(json!({})), connectors: Mutex::default(), fresh: AtomicBool::new(false), changed: AtomicU64::new(now()) }
     }
     /// Takes back what `saved` gave.
     pub fn remember(&self, saved: &Value) {
@@ -436,6 +438,8 @@ impl OpenRgb {
     }
 
     pub fn connected(&self) -> bool { self.connected.load(Ordering::Relaxed) }
+    /// How long nothing has changed about it.
+    pub fn calm(&self) -> u64 { now().saturating_sub(self.changed.load(Ordering::Relaxed)) }
     /// How many devices it gives us.
     pub fn count(&self) -> usize { lock(&self.devices).iter().filter(|d| lock(&lock(&d.part).hub).ready).count() }
     /// Whether it is worth keeping it running.
@@ -449,8 +453,9 @@ impl OpenRgb {
         let (mut taken, mut bases) = (HashSet::new(), HashSet::new()); // the lights there are now, and the devices they are on
         let (mut skipped, mut several, mut connected) = (Vec::new(), false, Vec::new());
         let mut devices = lock(&self.devices);
+        crate::devices::note_openrgb(list.iter().map(|c| c.location.as_str()));
+        self.changed.store(now(), Ordering::Relaxed);
         for (number, c) in list.iter().enumerate() {
-            crate::devices::note_openrgb(&c.location);
             if is_ours(kind_of(c.kind), &c.name, &c.location) { continue; }
             if pick_mode(&c.modes).is_some() { connected.extend(connectors(number as u32, c)); }
             if c.leds == 0 { continue; }
@@ -485,7 +490,7 @@ impl OpenRgb {
                 } else {
                     let (info, part) = (Arc::new(Mutex::new(info)), Arc::new(Mutex::new(Part { id: id.clone(), hub: hub.clone(), map, written: None, waiting: None })));
                     devices.push(Known { id, base: base.clone(), info: info.clone(), part: part.clone() });
-                    (self.add)(info, Box::new(RgbDevice { part, link: self.link.clone(), still: false }));
+                    (self.add)(info, Box::new(RgbDevice { part, link: self.link.clone(), still: false, hyperx: crate::hyperx::at(&c.location) }));
                 }
             }
         }
@@ -514,7 +519,7 @@ impl OpenRgb {
     pub fn run(&self) {
         while !self.stopped.load(Ordering::Relaxed) {
             let _ = self.session();
-            self.connected.store(false, Ordering::Relaxed);
+            if self.connected.swap(false, Ordering::Relaxed) { self.changed.store(now(), Ordering::Relaxed); }
             self.unready();
             if self.stopped.load(Ordering::Relaxed) { break; } // stop() closes the link itself, after the last messages
             *lock(&self.link.0) = None;
@@ -537,13 +542,22 @@ const FILE_SHA256: &str = include_str!("../openrgb.sha256");
 const FIRST_LOOK: u64 = 60_000;
 const QUIET: u32 = 0x0800_0000; // no window
 
+/// Its settings, with these devices switched on or off.
+pub fn allowed(mut settings: Value, may: &[(String, bool)]) -> Value {
+    if !settings.is_object() { settings = json!({}); }
+    if !settings["Detectors"].is_object() { settings["Detectors"] = json!({}); }
+    if !settings["Detectors"]["detectors"].is_object() { settings["Detectors"]["detectors"] = json!({}); }
+    for (name, yes) in may { settings["Detectors"]["detectors"][name] = (*yes).into(); }
+    settings
+}
+
 /// Runs OpenRGB's server out of sight, and only on a PC where it finds something this app cannot drive itself.
 /// Without administrator rights it reaches USB devices, not memory or motherboards, and needs no driver for that.
-pub struct Program { folder: PathBuf, wanted: Mutex<Option<bool>>, child: Mutex<Option<Child>>, busy: AtomicBool, error: Mutex<Option<String>> }
+pub struct Program { folder: PathBuf, wanted: Mutex<Option<bool>>, child: Mutex<Option<Child>>, busy: AtomicBool, error: Mutex<Option<String>>, told: Mutex<Vec<(String, bool)>> } // told: which keyboards it may have
 
 impl Program {
     pub fn new(root: &Path, saved: &Value) -> Program {
-        Program { folder: root.join("openrgb"), wanted: Mutex::new(saved["use"].as_bool()), child: Mutex::default(), busy: AtomicBool::new(false), error: Mutex::default() }
+        Program { folder: root.join("openrgb"), wanted: Mutex::new(saved["use"].as_bool()), child: Mutex::default(), busy: AtomicBool::new(false), error: Mutex::default(), told: Mutex::default() }
     }
     pub fn saved(&self) -> Value { json!({ "use": *lock(&self.wanted) }) }
     /// The zip has everything in a folder of its own.
@@ -556,12 +570,34 @@ impl Program {
             "possible": !FILE_SHA256.trim().is_empty() })
     }
 
+    /// Whether it is started on this PC, now or in a moment.
+    pub fn coming(&self) -> bool { *lock(&self.wanted) != Some(false) && self.file().is_some() }
+
+    /// A folder for its settings, apart from those of an OpenRGB that someone uses themselves. It begins with what that one knows, such as
+    /// how many lights are on a connector. `may`: keyboards by its names for them, and whether it may have them.
+    pub fn settings(&self, may: &[(String, bool)]) -> Res<PathBuf> {
+        let folder = self.folder.join("settings");
+        let file = folder.join("OpenRGB.json");
+        if !file.exists() {
+            std::fs::create_dir_all(&folder).map_err(text)?;
+            let before = PathBuf::from(std::env::var("APPDATA").map_err(text)?).join("OpenRGB");
+            for name in ["Configuration.json", "sizes.ors", "OpenRGB.json"] { let _ = std::fs::copy(before.join(name), folder.join(name)); }
+        }
+        let old = std::fs::read(&file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or(Value::Null);
+        std::fs::write(&file, serde_json::to_vec_pretty(&allowed(old, may)).map_err(text)?).map_err(text)?;
+        Ok(folder)
+    }
+
     fn start(&self) -> Res<()> {
         use std::os::windows::process::CommandExt;
         let file = self.file().ok_or("OpenRGB is not here")?;
         let mut child = lock(&self.child);
         if child.is_some() { return Ok(()); }
-        *child = Some(Command::new(&file).args(["--server", "--noautoconnect"]).current_dir(file.parent().unwrap_or(&self.folder))
+        let may = crate::hyperx::in_openrgb();
+        let mut program = Command::new(&file);
+        if let Ok(folder) = self.settings(&may) { program.arg("--config").arg(folder); } // without it, it has all keyboards, and keeps them
+        *lock(&self.told) = may;
+        *child = Some(program.args(["--server", "--noautoconnect"]).current_dir(file.parent().unwrap_or(&self.folder))
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(QUIET).spawn().map_err(text)?);
         Ok(())
     }
@@ -580,6 +616,7 @@ impl Program {
                 }
             }
             if lock(&self.child).as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None))) { *lock(&self.child) = None; }
+            if lock(&self.child).is_some() && *lock(&self.told) != crate::hyperx::in_openrgb() { self.stop(); } // it may have one more now, so it starts again
             sleep(5000);
         }
     }

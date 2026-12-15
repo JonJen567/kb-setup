@@ -93,7 +93,7 @@ if (-not [Environment]::Is64BitOperatingSystem) { throw 'This needs 64-bit Windo
 $known = @("$Target\openrgb", "$env:ProgramFiles\OpenRGB", "${env:ProgramFiles(x86)}\OpenRGB") | Where-Object { Test-Path "$_\OpenRGB.exe" }
 if (-not (Test-Path "$PSScriptRoot\openrgb.sha256") -or $known) { $OpenRgb = 'no' }   # this version cannot fetch it, or it is here already
 if ($OpenRgb -eq 'ask') {
-    Write-Host 'KB.Setup drives many lights by itself. For Corsair, ASUS, MSI, Gigabyte, SteelSeries, HyperX and other'
+    Write-Host 'KB.Setup drives many lights by itself. For Corsair, ASUS, MSI, Gigabyte, SteelSeries and other'
     Write-Host 'brands it uses OpenRGB, a free program from openrgb.org (a 21 MB download). You can also get it later, on the Setup page.'
     $OpenRgb = if ((Read-Host 'Get OpenRGB too? (Y/N)') -match '^\s*[yj]') { 'yes' } else { 'no' }
 }

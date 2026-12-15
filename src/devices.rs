@@ -166,7 +166,7 @@ const ROWS: &[(f64, &[u8])] = &[
     (1.0, &[104]), (2.3, &[107]), (3.5, &[106]), (7.0, &[41]), (11.3, &[110]), (12.5, &[111]), (13.7, &[98]), (15.0, &[108]),
     (16.2, &[77, 78, 76]), (20.0, &[95]), (21.5, &[96]),
 ];
-const LAST: usize = 22;
+pub const LAST: usize = 22;
 const G815: u16 = 0xc33f;
 
 pub fn key_columns() -> Vec<Vec<u8>> {
@@ -191,7 +191,7 @@ pub fn columns_of(answers: &[Vec<u8>]) -> Option<(Vec<Vec<u8>>, Vec<f64>)> {
     let places = columns.iter().map(|(i, _)| column_place(*i as f64)).collect();
     Some((columns.into_iter().map(|(_, ids)| ids).collect(), places))
 }
-fn column_place(column: f64) -> f64 { 0.1 + 0.5 * (column / LAST as f64) }
+pub fn column_place(column: f64) -> f64 { 0.1 + 0.5 * (column / LAST as f64) }
 
 /// Logitech keyboards such as the G815: per-key colour (feature 0x8081) with software control taken
 /// through 0x8071. Everything here lives in the keyboard's RAM, not its flash. A keyboard without
@@ -523,13 +523,13 @@ pub fn take_info(d: &DeviceInfo) { take(d) }
 
 /// USB ids of what OpenRGB has, driven or not, so that it is not offered as a device without a driver.
 static OPENRGB_HAS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-pub fn note_openrgb(location: &str) {
-    let l = location.to_lowercase();
-    if let Some(at) = l.find("vid_") {
-        let id: String = l[at..].chars().take(17).collect();
-        let mut list = lock(&OPENRGB_HAS);
-        if id.len() == 17 && !list.contains(&id) { list.push(id); }
-    }
+/// `locations`: of everything it has now.
+pub fn note_openrgb<'a>(locations: impl Iterator<Item = &'a str>) {
+    *lock(&OPENRGB_HAS) = locations.filter_map(|location| {
+        let l = location.to_lowercase();
+        let id: String = l[l.find("vid_")?..].chars().take(17).collect();
+        (id.len() == 17).then_some(id)
+    }).collect();
 }
 pub fn seen_by_openrgb(usb: &str) -> bool { lock(&OPENRGB_HAS).iter().any(|id| id == usb) }
 
@@ -549,9 +549,9 @@ pub fn key_usage(code: &str) -> Option<u8> {
     KEY_CODES.iter().find(|(c, _)| *c == code).map(|(_, u)| *u)
 }
 /// Where a key is on a full keyboard, as the keyboard driver above places its lights: 0.1 on the left to 0.6 on the right.
-pub fn key_place(code: &str) -> Option<f64> {
+pub fn key_place(code: &str) -> Option<f64> { key_column(code).map(column_place) }
+pub fn key_column(code: &str) -> Option<f64> {
     let usage = key_usage(code)?;
     let id = if usage >= 224 { usage - 120 } else { usage - 3 };
     ROWS.iter().find_map(|(start, ids)| ids.iter().position(|i| *i == id).map(|at| (start + at as f64).min(LAST as f64)))
-        .map(column_place)
 }

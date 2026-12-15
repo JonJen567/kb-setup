@@ -410,7 +410,7 @@ pub fn unknown() -> Vec<Value> {
         if !parts.iter().any(|e| e.usage_page() >= 0xff00) { continue; }
         seen.push(key);
         let usb = format!("vid_{:04x}&pid_{:04x}", key.0, key.1);
-        if devices::is_ours(None, "", &usb) || devices::seen_by_openrgb(&usb) || files.iter().any(|f| (f.vid, f.pid) == key) { continue; }
+        if devices::is_ours(None, "", &usb) || crate::hyperx::model(key.0, key.1).is_some() || devices::seen_by_openrgb(&usb) || files.iter().any(|f| (f.vid, f.pid) == key) { continue; }
         let name = parts.iter().find_map(|e| e.product_string().map(str::trim).filter(|s| !s.is_empty())).unwrap_or(if kind == "mouse" { "Mouse" } else { "Keyboard" });
         let maker = parts.iter().find_map(|e| e.manufacturer_string().map(str::trim).filter(|s| !s.is_empty())).unwrap_or("");
         found.push(json!({ "vid": format!("{:04x}", key.0), "pid": format!("{:04x}", key.1), "name": name, "maker": maker, "kind": kind }));
