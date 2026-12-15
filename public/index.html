@@ -30,6 +30,7 @@
 
 <main>
   <p id="banner" role="alert" hidden></p>
+  <div class="lost" id="lost" role="status" hidden><span id="lostText"></span><button type="button" class="small" id="lostBack">Undo</button></div>
   <div id="update" role="status" hidden><p id="updateText"></p><button type="button" class="main" id="updateNow">Update</button></div>
 
   <div class="page" data-in="own" id="ownPage" role="tabpanel" aria-labelledby="tabOwn" hidden>
@@ -50,11 +51,14 @@
     <section class="scenes" data-card="scenes" data-name="Scenes">
       <h2 class="hidden">Scenes</h2>
       <div id="scenes"></div>
-      <form id="sceneForm" hidden>
+      <form id="sceneForm" data-back="sceneNew" hidden>
         <label class="caption">Scene name<input id="sceneName" class="text" maxlength="40" required autocomplete="off"></label>
         <button class="main">Save scene</button>
         <button type="button" id="sceneCancel">Cancel</button>
+        <button type="button" id="sceneAdd">Add from a file</button>
+        <input type="file" id="sceneFile" accept=".json" hidden>
       </form>
+      <p id="sceneNote" class="note" role="status" hidden></p>
     </section>
     </div>
 
@@ -95,6 +99,7 @@
 
         <div class="effects" id="effects" role="radiogroup" aria-label="Effect"></div>
         <p class="note" id="effectNote" hidden></p>
+        <div class="row" id="screenField" hidden><label class="name" for="screenPick">Screen to follow<small id="screenGone" hidden>The one you chose is not connected</small></label><select class="text" id="screenPick"></select></div>
 
         <div class="sliders">
           <div class="slider"><label for="brightness">Brightness</label><output id="brightnessOut"></output>
@@ -102,16 +107,18 @@
           <div class="slider" id="speedField"><label for="speed">Speed</label><output id="speedOut"></output>
             <input type="range" id="speed" min="1" max="100"></div>
           <div class="slider" id="intensityField"><label for="intensity">Intensity</label><output id="intensityOut"></output>
-            <input type="range" id="intensity" min="1" max="100"></div>
+            <input type="range" id="intensity" min="1" max="100">
+            <svg class="wave" viewBox="0 0 32 20" aria-hidden="true"><path d="M2 10c3.5-2.6 5.8-2.6 9.3 0s5.8 2.6 9.3 0 5.8-2.6 9.3 0"/></svg><svg class="wave wild" viewBox="0 0 32 20" aria-hidden="true"><path d="M2 10l3-5 4 12 4.5-15 4.5 16 4.5-13 4 10 3.5-5"/></svg></div>
         </div>
       </div>
     </section>
 
     <section class="panel" id="mapPanel" data-card="map" data-name="Light map">
       <div class="head"><h2>Light map</h2><button type="button" class="small" id="mapReset">Put all back</button></div>
-      <p class="note">Your room seen from above. Drag each light to where it stands, and effects move through the room the right way.</p>
-      <div class="map" id="map"><canvas id="mapField" width="32" height="16" aria-hidden="true"></canvas>
-        <span class="edge">Far side</span><div class="floor" id="mapFloor"></div><span class="edge">Where you sit</span></div>
+      <p class="note" id="mapNote"></p>
+      <div class="choose" id="mapView" role="group" aria-label="What to show"></div>
+      <div class="map" id="map"><canvas id="mapField" width="32" height="16" aria-hidden="true"></canvas><svg id="mapRoom" viewBox="-75 -20 250 140" aria-hidden="true"></svg>
+        <span class="edge">Far side</span><div class="floor" id="mapFloor"></div><span class="edge" id="mapNear">Where you sit</span></div>
       <div id="mapTools">
         <div class="head"><h3 id="mapName"></h3>
           <button type="button" class="small" id="mapBlink">Blink</button>
@@ -122,20 +129,23 @@
           <div class="slider"><label for="mapTurn">Turned</label><output id="mapTurnOut"></output><input type="range" id="mapTurn" min="0" max="360" step="5"></div>
         </div>
       </div>
-      <p class="note" id="mapHint">Choose a light to turn it, or to let it blink so you see which it is.</p>
+      <p class="note" id="mapHint">Choose a light to turn it or make it blink.</p>
       <div class="choice" role="group" aria-label="Effects move"><span class="caption">Effects move</span><div class="choose" id="flow"></div></div>
-      <p class="note" id="flowNote">This is for Wave, Blend and Music. Screen and Movie always follow the picture from left to right.</p>
+      <p class="note" id="flowNote">For Wave, Blend and Music. Screen and Movie go left to right: lights beside you take the nearest edge of the screen, those behind you a mix of all of it.</p>
     </section>
 
     <section class="panel" data-card="schedule" data-name="Schedule">
       <div class="head"><h2>Schedule</h2><button type="button" class="small" id="timerNew">Add a time</button></div>
       <div id="timers" class="list"></div>
-      <form id="timerForm" hidden>
+      <form id="timerForm" data-back="timerNew" hidden>
         <div class="pair">
-          <label class="caption">Time<input type="time" id="timerTime" class="text" required></label>
+          <label class="caption">When<select id="timerWhen" class="text"><option value="">At a time</option><option value="up">Sunrise</option><option value="down">Sunset</option></select></label>
+          <label class="caption" id="timerTimeField">Time<input type="time" id="timerTime" class="text" required></label>
+          <label class="caption" id="timerShiftField">Earlier or later<select id="timerShift" class="text"></select></label>
           <label class="caption">What happens<select id="timerAction" class="text"></select></label>
           <label class="caption">Fade<select id="timerFade" class="text"></select></label>
         </div>
+        <div id="timerTown"><p class="note" id="townNote"></p><div class="pair" id="townForm"><label class="caption">Your town<input type="text" id="townName" class="text" maxlength="80" autocomplete="off"></label><button type="button" id="townFind">Find</button></div></div>
         <div class="days" id="timerDays" role="group" aria-label="Days"></div>
         <p class="error" id="timerError" role="alert" hidden></p>
         <div class="actions">
@@ -146,7 +156,7 @@
       </form>
       <div class="list after">
         <div class="row"><label class="name" for="away">Turn the lights off when the PC is unused
-          <small>Keyboard or mouse brings them back. A controller alone doesn’t count as use, but the lights stay on during a game mode.</small></label>
+          <small>Keyboard or mouse turns them on again. A controller doesn’t count, but the lights stay on during a game mode, and during a film when its player keeps the screen on.</small></label>
           <select id="away" class="text"></select></div>
         <div class="row"><label class="name" for="keys">Keyboard shortcuts
           <small><kbd>Ctrl</kbd> <kbd>Alt</kbd> with <kbd>End</kbd> on or off, <kbd>Page Up</kbd> brighter, <kbd>Page Down</kbd> dimmer, <kbd>Home</kbd> next scene</small></label>
@@ -205,7 +215,7 @@
     <div class="zone stack" data-zone="right">
       <section class="panel" data-card="speakers" data-name="Play sound through"><h2>Play sound through</h2><div class="speakers" id="speakers" role="group" aria-label="Play sound through"></div></section>
       <section class="panel" data-card="players" data-name="Sliders inside the players"><h2>Sliders inside the players</h2>
-        <p class="note">With these connected, the volume slider in KB.Home moves the one inside Spotify and YouTube. Without them it changes Windows’ volume for the program.</p>
+        <p class="note">When connected, the volume slider in KB.Home changes the volume inside Spotify and YouTube. Otherwise it changes the program’s volume in Windows.</p>
         <div class="list">
           <div class="row"><div class="name">Spotify<small id="spotifyNow"></small></div><button type="button" class="small" id="spotifyForget" hidden>Disconnect</button></div>
           <div class="row"><div class="name">YouTube in Chrome<small id="youtubeNow"></small></div></div>
@@ -235,7 +245,7 @@
     <div class="zone stack" data-zone="top"></div>
     <div class="zone stack" data-zone="left">
     <section class="panel" data-card="dpi" data-name="Mouse DPI">
-      <p class="note" id="mouseNote">Asking the mouse…</p>
+      <p class="note" id="mouseNote">Reading the mouse…</p>
       <div id="mouseControls" hidden>
         <div class="slider" id="dpiField"><label for="dpi">DPI</label><output id="dpiOut"></output>
           <input type="range" id="dpi" min="0" max="1000"></div>
@@ -250,8 +260,8 @@
     </div>
     <div class="zone stack" data-zone="right">
     <section class="panel" data-card="dpinote" data-name="Good to know"><h2>Good to know</h2>
-      <p class="note">A higher DPI moves the pointer further for the same hand movement. Games need a lower sensitivity to feel the same.</p>
-      <p class="note">A DPI button on the mouse still works, and its steps are unchanged. KB.Setup sets your DPI again each time the mouse connects.</p></section>
+      <p class="note">A higher DPI moves the pointer further. Lower the sensitivity in games to match.</p>
+      <p class="note">The DPI button on the mouse still works. KB.Setup sets this DPI each time the mouse connects.</p></section>
     </div>
   </div>
 
@@ -260,11 +270,11 @@
     <div class="zone stack" data-zone="top"></div>
     <div class="zone stack" data-zone="left">
       <section class="panel" data-card="mode" data-name="Game mode">
-        <div class="head"><h2 id="gameNow">No game mode is on</h2><button type="button" class="main" id="gameStop" hidden>Turn off</button></div>
+        <div class="head"><h2 id="gameNow">No game mode is on</h2><button type="button" class="link" data-help="games">Help</button><button type="button" class="main" id="gameStop" hidden>Turn off</button></div>
         <p class="note" id="gameNote"></p>
         <p class="error" id="gameError" role="alert" hidden></p>
         <div class="list after"><div class="row"><label class="name" for="gameAuto">Switch on by itself when a game starts
-          <small>Your lights and volumes go back when the game closes. Anything you change while playing stays.</small></label>
+          <small>Lights and volumes go back when the game closes. Changes made while playing stay.</small></label>
           <input type="checkbox" class="switch" id="gameAuto"></div></div>
       </section>
       <section class="panel" id="mode-multiplayer" data-card="multiplayer" data-name="Multiplayer mode"></section>
@@ -281,14 +291,14 @@
     <h2 class="title">Storage</h2>
     <div class="zone stack" data-zone="top">
       <section class="panel" data-card="space" data-name="Storage space">
-        <div class="head"><h2>Storage space</h2><button type="button" class="main" id="storeLook">Look for unused things</button></div>
+        <div class="head"><h2>Storage space</h2><button type="button" class="link" data-help="storage">Help</button><button type="button" class="main" id="storeLook">Look for unused things</button></div>
         <div id="drives"></div>
         <p class="note" id="storeNote" role="status"></p>
         <p class="error" id="storeError" role="alert" hidden></p>
         <div class="list after">
           <div class="row"><div class="name">Recycle Bin<small id="binNote"></small></div><button type="button" class="small" id="binEmpty" hidden>Empty</button></div>
           <div class="row" id="keptRow" hidden><div class="name">Things you keep<small id="keptNote"></small></div><button type="button" class="small" id="keptForget">Suggest them again</button></div>
-          <div class="row"><div class="name">Windows updates and system files<small>Windows has a cleaner of its own for these.</small></div><button type="button" class="small" id="storeWindows">Open</button></div>
+          <div class="row"><div class="name">Windows updates and system files<small>Opens the cleaner in Windows.</small></div><button type="button" class="small" id="storeWindows">Open</button></div>
         </div>
       </section>
     </div>
@@ -305,16 +315,17 @@
 
   <div class="page" data-in="setup" id="setupPage" role="tabpanel" aria-labelledby="tabSetup">
     <h2 class="title">Setup</h2>
+    <div class="choose setup-parts" id="setupPart" role="group" aria-label="Part of the setup"></div>
     <div class="zone stack" data-zone="top">
     <section class="panel welcome" id="welcome" data-card="welcome" data-name="Welcome" hidden>
       <h2>Welcome to KB.Setup</h2>
-      <p class="note">Lights on your desk show up by themselves. Search your network for lamps, air conditioners and fans. Pages for things you don’t have stay hidden.</p>
+      <p class="note">KB.Setup finds lights on your desk by itself. Search the network for lamps, air conditioners and fans. Sound, Games and Storage in the menu work without any of them.</p>
     </section>
     </div>
 
     <div class="zone stack" data-zone="left">
-      <section class="panel" data-card="add" data-name="Add a device">
-        <div class="head"><h2>Add a device</h2><button type="button" class="main" id="search"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg><span id="searchText">Search my network</span></button></div>
+      <section class="panel" data-card="add" data-name="Add from the network">
+        <div class="head"><h2>Add from the network</h2><button type="button" class="link" data-help="network">Help</button><button type="button" class="main" id="search"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg><span id="searchText">Search my network</span></button></div>
         <p class="note" id="searchNote"></p>
         <div id="results" class="list"></div>
         <details id="byHand"><summary>Add by address</summary>
@@ -330,8 +341,19 @@
         <p class="error" id="addError" role="alert" hidden></p>
       </section>
 
+      <section class="panel" id="othersPanel" data-card="others" data-name="Add a keyboard or mouse"><div class="head"><h2>Add a keyboard or mouse</h2><button type="button" class="link" data-help="keyboard">Help</button></div>
+        <p class="note" id="othersNote">Looking for keyboards and mice…</p>
+        <div id="others" class="list"></div>
+        <details id="notHere"><summary>Mine is not here</summary>
+          <ol class="steps"><li>Connect it with its cable or its USB receiver, not over Bluetooth.</li>
+            <li>Wait a few seconds. If KB.Setup cannot use it yet, it comes up here by itself, with a button to get support or to learn it.</li>
+            <li>Only keyboards and mice with lights or settings of their own come up. For a mousepad, a headset or a fan, try OpenRGB under Lights from more brands.</li></ol>
+          <div class="actions"><button type="button" class="small" id="askAny">Ask for a device on GitHub</button></div>
+        </details>
+        <p class="error" id="othersError" role="alert" hidden></p></section>
+
       <section class="panel" data-card="home" data-name="Home Assistant">
-        <h2>Home Assistant</h2>
+        <div class="head"><h2>Home Assistant</h2><button type="button" class="link" data-help="home">Help</button></div>
         <p class="note" id="homeNote"></p>
         <details id="homeConnect"><summary>Connect Home Assistant</summary>
           <form id="homeForm">
@@ -351,37 +373,57 @@
       </section>
 
       <section class="panel" data-card="brands" data-name="Lights from more brands">
-        <div class="head"><h2>Lights from more brands</h2><button type="button" class="small" id="rgbGet">Get OpenRGB</button><input type="checkbox" class="switch" id="rgbUse" aria-label="Use OpenRGB"></div>
+        <div class="head"><h2>Lights from more brands</h2><button type="button" class="link" data-help="openrgb">Help</button><button type="button" class="small" id="rgbGet">Get OpenRGB</button><input type="checkbox" class="switch" id="rgbUse" aria-label="Use OpenRGB"></div>
         <p class="note" id="rgbNow"></p>
         <div class="row" id="rgbParts" hidden><label class="name" for="rgbApart">Each fan and strip on its own<small>Off makes one light of everything on the same controller</small></label><input type="checkbox" class="switch" id="rgbApart"></div>
-        <p class="note">OpenRGB is a free program that knows most keyboards, mice, fans and strips. Memory, graphics cards and many motherboards show up only when you start OpenRGB yourself as administrator. Close iCUE, Synapse, G HUB or Armoury Crate while you use it, as two programs at once fight over the lights.</p>
+        <div id="rgbSizes" hidden><h3>Strips and fans you plugged in yourself</h3><p class="note">They cannot tell how many lights they have, so say it here. Their box often says it. If not, start low and go up until the last one lights.</p><div id="rgbConnectors"></div></div>
+        <p class="note">OpenRGB is a free program for most keyboards, mice, fans and strips. For memory, graphics cards and many motherboards, start it yourself as administrator. Close iCUE, Synapse, G HUB and Armoury Crate first: only one program can control the lights at a time.</p>
         <p class="error" id="rgbError" role="alert" hidden></p>
+      </section>
+      <section class="panel" data-card="help" data-name="Help"><h2>Help</h2>
+        <details class="topic" id="help-wrong"><summary>Something is wrong</summary>
+          <p class="note">Copy this and paste it to the one who helps you. KB.Setup sends nothing by itself. Names, addresses, keys and folders are left out, but read it first.</p>
+          <label class="wrongsaid">What happened?<input type="text" class="text" id="wrongSaid" maxlength="300" autocomplete="off" placeholder="For example: the keyboard goes dark after a game"></label>
+          <pre class="report" id="wrongText" tabindex="0" aria-label="The text that is copied"></pre>
+          <div class="deeds"><button type="button" class="main small" id="wrongCopy">Copy</button></div><p class="note" id="wrongNote" role="status"></p></details>
+        <details class="topic" id="help-lights"><summary>My lights do not come up</summary><ol class="steps"><li>Connect a keyboard or mouse with its cable or USB receiver, not over Bluetooth.</li><li>Close the maker’s own program, such as iCUE, Synapse, G HUB or Armoury Crate, also from the corner of the taskbar. Two programs at once fight over the lights.</li><li>A lamp must be on the same network as this PC. Press Search my network under Devices.</li><li>Still missing? Turn on OpenRGB under Lights from more brands, or ask for the device under Add a keyboard or mouse.</li></ol></details>
+        <details class="topic" id="help-network"><summary>Add a lamp, fan or air conditioner</summary><ol class="steps"><li>Connect it to your home network first, with the app from its maker.</li><li>Press Search my network. What answers comes up in a list: choose Add.</li><li>Nothing came up? Open Add by address, choose the kind, and type the address. The address is four numbers with points, such as 192.168.1.20. Your router or the maker’s app shows it.</li></ol></details>
+        <details class="topic" id="help-keyboard"><summary>Add an unknown keyboard or mouse</summary><ol class="steps"><li>Connect it with its cable or USB receiver. It comes up under Add a keyboard or mouse.</li><li>Get support: someone has made a file for it already. One press, and it works.</li><li>Learn it: KB.Setup watches what the maker’s own program sends, and then does the same. You choose four colours in that program, one at a time, and KB.Setup tells you when.</li><li>For a keyboard, you then press each key that lights up, so that effects know where the keys are.</li></ol><p class="note">Learning needs USBPcap, a free program, and Windows asks for permission. While it runs, do not type passwords: what is typed on USB keyboards is recorded too. The recording is deleted as soon as it has been read. A device that locks or scrambles its messages cannot be learned.</p></details>
+        <details class="topic" id="help-openrgb"><summary>What OpenRGB is for</summary><ol class="steps"><li>OpenRGB is a free program that knows hundreds of keyboards, mice, fans, strips and other parts. KB.Setup uses it for what it cannot reach by itself.</li><li>Press Get OpenRGB under Lights from more brands. KB.Setup fetches it, starts it and stops it for you.</li><li>Lights on memory, graphics cards and many motherboards only show up when you start OpenRGB yourself as administrator.</li><li>A strip or fan on the motherboard or a hub stays dark until it is known how many lights it has. Set the number under Strips and fans you plugged in yourself.</li></ol></details>
+        <details class="topic" id="help-home"><summary>Connect Home Assistant</summary><ol class="steps"><li>Home Assistant is a free program that many use to steer their whole home. You only need this if you have it already.</li><li>In Home Assistant, open your profile, then Security. Under Long-lived access tokens, choose Create token. A token is a long password made for one program.</li><li>Copy it, and paste it here together with the address of Home Assistant.</li><li>Tick what you want in KB.Setup. Lamps join your lights, and the rest goes to the Air page.</li></ol></details>
+        <details class="topic" id="help-games"><summary>What game mode does</summary><ol class="steps"><li>When a game starts, KB.Setup can change the lights, turn music or calls down, and close programs you have ticked.</li><li>Multiplayer and Story are two sets of choices. Each game uses one of them: choose which under Your games.</li><li>When the game closes, lights and volumes go back. Closed programs are not opened again.</li></ol></details>
+        <details class="topic" id="help-storage"><summary>What Storage deletes</summary><ol class="steps"><li>Nothing, until you tick something and press the button.</li><li>Files go to the Recycle Bin, where you can get them back until it is emptied.</li><li>Games are removed by the shop they came from, or by Windows. To play again, you download them again.</li></ol></details>
+        <details class="topic" id="help-stop"><summary>Closing and stopping</summary><ol class="steps"><li>Closing the window leaves KB.Setup running, so lights, game mode and the schedule go on.</li><li>Stop, under About, ends it. Keyboards, mice and strips then go back to their own lighting. Hue lamps and lamps from Home Assistant stay as they are.</li></ol></details>
       </section>
     </div>
 
     <div class="zone stack" data-zone="right">
       <section class="panel" data-card="mine" data-name="Your devices"><h2>Your devices</h2><div id="mine" class="list"></div><p class="error" id="mineError" role="alert" hidden></p></section>
       <section class="panel" data-card="look" data-name="Look"><h2>Look</h2>
-        <div class="themes" id="themes" role="group" aria-label="Theme"></div>
+        <div class="themes few" id="themes" role="group" aria-label="Theme"></div>
+        <button type="button" class="link" id="themesMore" aria-controls="themes"></button>
         <h3 id="accentName">Accent colour</h3>
         <div class="swatches accents" id="accents" role="group" aria-labelledby="accentName"></div>
         <div class="list after">
           <div class="row"><span class="name" id="cornersName">Corners</span><div class="choose" id="corners" role="group" aria-labelledby="cornersName"></div></div>
           <div class="row"><span class="name" id="sizeName">Text size</span><div class="choose" id="size" role="group" aria-labelledby="sizeName"></div></div>
-          <div class="row"><span class="name" id="menuName">Menu</span><div class="choose" id="menu" role="group" aria-labelledby="menuName"></div></div>
+          <div class="row"><span class="name" id="motionName">Movement</span><div class="choose" id="motion" role="group" aria-labelledby="motionName"></div></div>
+          <div class="row"><span class="name" id="menuName">Place of the menu</span><div class="choose" id="menu" role="group" aria-labelledby="menuName"></div></div>
           <div class="row"><label class="name" for="start">Opens on</label><select id="start" class="text"></select></div>
         </div>
         <h3 id="pagesName">Pages in the menu</h3>
         <div class="chips" id="pages" role="group" aria-labelledby="pagesName"></div>
         <div class="actions"><button type="button" id="arrangeToo">Arrange cards</button></div></section>
       <section class="panel" data-card="parts" data-name="The picture of your desk"><h2>The picture of your desk</h2>
-        <p class="note">It shows what KB.Setup finds. Add what it can’t see, or leave something out.</p>
+        <p class="note">Shows what KB.Setup finds. Add or hide parts here.</p>
         <div class="chips" id="parts" role="group" aria-label="What the picture shows"></div>
         <div class="list" id="partLooks"></div></section>
       <section class="panel" data-card="about" data-name="KB.Setup"><h2>KB.Setup</h2>
         <div class="list">
           <div class="row"><div class="name">Version<small id="versionNow"></small></div><button type="button" class="small" id="updateLook" hidden>Check for updates</button></div>
-          <div class="row"><div class="name">Stop KB.Setup<small>Your devices go back to their own lighting. Closing the window alone leaves the lights on.</small></div><button type="button" class="small" id="quit">Stop</button></div>
+          <div class="row"><div class="name">Copy of your settings<small id="copyNote">Scenes, colours, schedule, game modes and the look of this page. No keys or sign-ins are in it, but it names your lamps, so keep it to yourself.</small></div>
+            <div class="deeds"><button type="button" class="small" id="copySave">Save a copy</button><button type="button" class="small" id="copyUse">Use a copy</button></div><input type="file" id="copyFile" accept=".json,application/json" hidden></div>
+          <div class="row"><div class="name">Stop KB.Setup<small>Keyboards, mice and strips go back to their own lighting, and lamps stay as they are. Closing the window leaves the lights on.</small></div><button type="button" class="small" id="quit">Stop</button></div>
         </div></section>
     </div>
   </div>
@@ -403,6 +445,12 @@
 </div>
 <div class="hidden" id="arrangeSaid" role="status"></div>
 
+<!-- Ctrl+F: find a card by its name -->
+<dialog class="finder" id="finder" aria-label="Find a card or a setting">
+  <input class="text" id="finderField" type="search" placeholder="Find a card or a setting" aria-label="Name of the card or the setting" autocomplete="off">
+  <ul id="finderList"></ul>
+</dialog>
+
 <script src="color.js"></script>
 <script src="scenes.js"></script>
 <script src="scene.js"></script>
@@ -410,5 +458,6 @@
 <script src="look.js"></script>
 <script src="map.js"></script>
 <script src="storage.js"></script>
+<script src="devices.js"></script>
 </body>
 </html>

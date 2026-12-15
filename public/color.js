@@ -113,8 +113,8 @@
     }
   }
 
-  // Where a light's points are on the map: 0,0 is far to the left and 1,1 near to the right, and it is twice as wide as
-  // deep. `positions` are their standard places and `depth` how near they are; `place` is where its owner put the light.
+  // Where a light's points are. From 0,0, far to the left, to 1,1, near to the right, is the desk, twice as wide as deep.
+  // The one who uses it sits at 0.5,1, and the rest of the room lies around that. `positions` are their standard places and `depth` how near they are; `place` is where its owner put the light.
   function spots(positions, depth, place) {
     const from = Math.min(...positions);
     const span = Math.max(...positions) - from;
@@ -138,10 +138,15 @@
     }
   }
 
-  // Colour of one spot. The screen's colours always lie from left to right, and a candle flickers on its own wherever it stands.
+  // Colour of one spot. The screen's colours always lie from left to right, with the nearest edge for what stands beside the
+  // desk and a calm mix of all for what stands behind the one who sits there. A candle flickers on its own wherever it stands.
   function colorOnMap(look, spot, flow, t, live) {
     const x = look.effect === 'candle' ? spot.own : FOLLOWS_SCREEN.includes(look.effect) ? spot.x : along(flow, spot);
-    return colorAt(look, x, t, live);
+    const color = colorAt(look, x, t, live);
+    const behind = FOLLOWS_SCREEN.includes(look.effect) ? Math.min(1, Math.max(0, spot.y - 1)) : 0;
+    if (!behind) return color;
+    const all = [0, 1, 2, 3, 4].map((i) => colorAt(look, i / 4, t, live));
+    return mix(color, color.map((_, c) => all.reduce((sum, one) => sum + one[c], 0) / 5), behind);
   }
 
   // Screen averages come out dull and dark: lift the colour away from grey and brighten it.

@@ -9,9 +9,10 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-const KEY: &[u8] = include_bytes!("../update-key.public");
+pub(crate) const KEY: &[u8] = include_bytes!("../update-key.public");
 const PLACE: &str = include_str!("../update-url.txt"); // the web folder with update.json and KB.Setup.zip. Empty: no updates
 const EVERY: u64 = 6 * 3600 * 1000;
+const SOON: u64 = 5 * 60 * 1000;
 const LARGEST: usize = 60_000_000;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,7 +27,7 @@ fn numbers(version: &str) -> Option<Vec<u32>> {
 }
 
 /// Whether the maker of KB.Setup signed these words.
-fn genuine(words: &[u8], signature: &[u8], key: &[u8]) -> bool {
+pub(crate) fn genuine(words: &[u8], signature: &[u8], key: &[u8]) -> bool {
     use windows::Win32::Security::Cryptography::*;
     let mut handle = BCRYPT_KEY_HANDLE::default();
     unsafe {
@@ -49,7 +50,7 @@ fn read_offer(file: &[u8], key: &[u8]) -> Res<Offer> {
     Ok(offer)
 }
 
-fn place() -> String { std::env::var("KBSETUP_UPDATES").unwrap_or_else(|_| PLACE.trim().into()) } // another place is for testing. The signature counts there too
+pub(crate) fn place() -> String { std::env::var("KBSETUP_UPDATES").unwrap_or_else(|_| PLACE.trim().into()) } // another place is for testing. The signature counts there too
 
 impl Updates {
     /// Only an installed copy updates itself, not the folder KB.Setup is made in.
@@ -76,8 +77,9 @@ impl Updates {
         if let Ok(why) = std::fs::read_to_string(&failed) { *lock(&self.error) = Some(format!("The update did not work, so the old version is back. {}", why.trim_start_matches('\u{feff}').trim())); let _ = std::fs::remove_file(&failed); }
         sleep(5000);
         loop {
-            if let Err(e) = self.look() { eprintln!("Updates: {e}"); }
-            sleep(EVERY);
+            let looked = self.look();
+            if let Err(e) = &looked { eprintln!("Updates: {e}"); }
+            sleep(if looked.is_ok() { EVERY } else { SOON }); // Wi-Fi is often not ready right after signing in
         }
     }
 

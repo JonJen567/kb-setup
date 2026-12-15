@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// The extension in chrome-extension\, known by the key in its manifest. It may only use /api/youtube.
 const EXTENSION: &str = "chrome-extension://ncjilendccfpaiokcopleknleaggiljk";
-const LARGEST: usize = 100_000;
+const LARGEST: usize = 1 << 20; // fifty scenes of a house full of lamps fit
 
 macro_rules! file { ($name:literal) => { include_bytes!(concat!("../", $name)).as_slice() }; }
 fn page(path: &str) -> Option<(&'static [u8], &'static str)> {
@@ -28,6 +28,7 @@ fn page(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/look.js" => (file!("public/look.js"), JS),
         "/map.js" => (file!("public/map.js"), JS),
         "/storage.js" => (file!("public/storage.js"), JS),
+        "/devices.js" => (file!("public/devices.js"), JS),
         "/app.js" => (file!("public/app.js"), JS),
         _ => return None,
     })
@@ -67,6 +68,17 @@ fn read(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Request> {
     Some(r)
 }
 
+/// What a browser may do with the page: run its own scripts and nothing else, ask only this server, and never show it
+/// inside another page, where someone could be tricked into pressing its buttons. The one script that is written in the page
+/// itself is known by its SHA-256.
+static RULES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use sha2::{Digest, Sha256};
+    let html = include_str!("../public/index.html");
+    let inside: Vec<String> = html.split("<script>").skip(1).filter_map(|s| s.split("</script>").next()).map(|s| format!(" 'sha256-{}'", crate::util::base64(&Sha256::digest(s.replace("\r\n", "\n").as_bytes())))).collect();
+    format!("Content-Security-Policy: default-src 'none'; script-src 'self'{}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\
+        X-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n", inside.concat())
+});
+
 struct Reply { code: u16, body: Vec<u8>, kind: &'static str }
 fn json_reply(code: u16, body: &Value) -> Reply { Reply { code, body: body.to_string().into_bytes(), kind: "application/json" } }
 fn failed(code: u16, why: &str) -> Reply { json_reply(code, &json!({ "error": why })) }
@@ -79,8 +91,8 @@ fn serve(mut stream: TcpStream) {
     while let Some(r) = read(&mut stream, &mut buf) {
         let reply = answer(&r, &stream);
         let status = match reply.code { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", _ => "Not Found" };
-        let head = format!("HTTP/1.1 {} {status}\r\nContent-Type: {}; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
-            reply.code, reply.kind, reply.body.len(), if r.keep { "keep-alive" } else { "close" });
+        let head = format!("HTTP/1.1 {} {status}\r\nContent-Type: {}; charset=utf-8\r\nCache-Control: no-store\r\n{}Content-Length: {}\r\nConnection: {}\r\n\r\n",
+            reply.code, reply.kind, *RULES, reply.body.len(), if r.keep { "keep-alive" } else { "close" });
         if stream.write_all(&[head.as_bytes(), &reply.body].concat()).is_err() || !r.keep { return; }
     }
 }
@@ -131,15 +143,17 @@ fn look_up(path: &str) -> Option<Value> {
             let apps: Vec<Value> = win::apps().into_iter().filter(|(id, ..)| games::closable(id)).map(|(id, name, mb)| json!({ "id": id, "name": name, "mb": mb })).collect();
             json!({ "library": a.games.library(), "apps": apps })
         }
-        "/api/mouse" => a.mouse.dpi().unwrap_or_else(|e| json!({ "error": e })),
+        "/api/mouse" => a.mouse.dpi().or_else(|e| crate::devfile::dpi().map_err(|_| e)).unwrap_or_else(|e| json!({ "error": e })),
+        "/api/devices" => crate::devfile::snapshot(),
         "/api/media" => json!({ "levels": a.media.levels_json() }),
         "/api/media?playing" => { a.media.spotify.read_soon(); json!({ "levels": a.media.levels_json() }) } // answers with what is known; the next look has the newer volume
         "/api/sound" => a.media.sound.read(),
         "/api/air" => a.air.read(),
+        "/api/report" => json!({ "text": a.report() }),
         "/api/storage" => a.storage.read(),
         "/api/home" => crate::app::home_things().unwrap_or_else(|e| json!({ "error": e })),
         "/api/sound/icons" => json!(*lock(&a.media.sound.icons)),
-        "/api/live" => { let l = a.live.readings(); json!({ "screen": l.screen, "movie": l.movie, "level": l.level, "calm": a.live.calm_readings().level }) }
+        "/api/live" => { let l = a.live.readings(); json!({ "screen": l.screen, "movie": l.movie, "level": l.level, "calm": if a.hue.is_fast() { l.level } else { a.live.held_readings().level } }) }
         _ => return None,
     })
 }
@@ -162,14 +176,26 @@ fn act(path: &str, body: &Value) -> Option<Res<Option<Value>>> {
         "/api/air" => a.air.set(&words("id"), &body["set"]).map(|()| Some(a.air.read())),
         "/api/picture" => { *lock(&a.picture) = picture_of(body); save(); Ok(None) }
         "/api/view" => { let view = view_of(body); crate::window::tint(a.port, theme(&view)); *lock(&a.view) = view; save(); Ok(None) }
+        "/api/place" => done(crate::sun::find(&words("name")).map(|place| { *lock(&a.place) = place; save(); })),
+        "/api/screen" => done(a.live.follow(&words("id")).map(|()| save())),
         "/api/openrgb" => match words("do").as_str() {
             how @ ("together" | "apart") => { a.openrgb.keep_together(how == "together"); save(); Ok(None) }
+            "size" => done(a.openrgb.resize(&words("id"), body["count"].as_u64().unwrap_or(u64::MAX))),
             wish => done(a.rgb_program.want(wish)),
         },
         "/api/games" => done(a.games.change(body).map(|()| a.watch_live())),
         "/api/games/start" => done(a.games.start(&words("mode"))),
         "/api/games/stop" => { a.games.stop(); Ok(None) }
-        "/api/mouse" => a.mouse.set_dpi(&body["dpi"]).map(|now| { save(); Some(now) }),
+        "/api/mouse" => if a.mouse.connected() { a.mouse.set_dpi(&body["dpi"]) } else { crate::devfile::set_dpi(&body["dpi"]) }.map(|now| { save(); Some(now) }),
+        "/api/devices" => match words("do").as_str() {
+            "get" => crate::devfile::download(&words("vid"), &words("pid")).map(|()| Some(crate::devfile::snapshot())),
+            "remove" => crate::devfile::remove_file(&words("id")).map(|()| Some(crate::devfile::snapshot())),
+            "restore" => crate::devfile::restore_file(&words("id")).map(|()| Some(crate::devfile::snapshot())),
+            "usbpcap" => { win::open("https://desowin.org/usbpcap/", ""); Ok(Some(crate::devfile::snapshot())) }
+            "folder" => { let _ = std::fs::create_dir_all(a.root.join("devices")); win::open(&a.root.join("devices").to_string_lossy(), ""); Ok(Some(crate::devfile::snapshot())) }
+            "ask" => { win::open(&crate::devfile::ask_page(&words("name"), &words("vid"), &words("pid")), ""); Ok(Some(crate::devfile::snapshot())) }
+            _ => crate::learn::act(body).map(|()| Some(crate::devfile::snapshot())),
+        },
         // For the second monitor's slider. Answers with the programs whose own slider moved.
         "/api/media" => a.media.set_inside(&body["level"], None).map(|done| Some(json!({ "done": done, "levels": a.media.levels_json() }))),
         "/api/spotify/connect" => done(a.media.spotify.begin(&words("clientId")).map(|page| win::open(&page, ""))), // in the usual browser, where you are probably signed in
@@ -187,6 +213,18 @@ fn act(path: &str, body: &Value) -> Option<Res<Option<Value>>> {
         "/api/storage/forget" => { a.storage.forget_kept(); save(); Ok(Some(a.storage.read())) }
         "/api/update/look" => done(a.updates.look()),
         "/api/update" => done(a.updates.install()),
+        "/api/fade" => match state::whole(&body["minutes"]) { // to dark and off, as before the PC goes to sleep. 0 takes it back
+            Some(0) => { a.engine.stop_dimming(); Ok(None) }
+            Some(minutes @ 1..=60) => { a.engine.dim_out(minutes); Ok(None) }
+            _ => Err("Choose from 0 to 60 minutes".into()),
+        },
+        "/api/timer" => match (state::whole(&body["left"]), state::whole(&body["whole"])) { // in seconds. 0 left takes it back
+            (Some(left @ 0..=36_000), Some(whole @ 1..=36_000)) => { a.engine.count(left as u64, whole as u64); Ok(None) }
+            _ => Err("Choose up to ten hours".into()),
+        },
+        "/api/copy" => crate::app::copy_settings().map(Some),
+        "/api/scene/share" => crate::app::share_scene(&body["id"]).map(Some),
+        "/api/copy/use" => done(crate::app::put_back(&body["copy"])),
         "/api/quit" => { spawn(|| { sleep(100); crate::app::quit(); }); Ok(None) }
         _ => return None,
     })
@@ -208,7 +246,7 @@ pub fn view_of(wish: &Value) -> Value {
     let words = |v: &Value| v.as_array().is_some_and(|l| l.len() <= 200 && l.iter().all(word));
     let map = |v: &Value, fits: &dyn Fn(&Value) -> bool| v.as_object().is_some_and(|m| m.len() <= 40 && m.iter().all(|(k, v)| k.len() <= 64 && fits(v)));
     let fits = |key: &str, v: &Value| match key {
-        "theme" | "accent" | "corners" | "size" | "menu" | "start" => word(v),
+        "theme" | "accent" | "corners" | "size" | "menu" | "motion" | "start" => word(v),
         "away" | "hidden" => words(v),
         "cards" => map(v, &words),
         "columns" => map(v, &word),
@@ -240,6 +278,12 @@ pub fn theme(view: &Value) -> ([u8; 3], bool) {
         "Sakura" => ([249, 227, 234], true),
         "Mint" => ([223, 241, 232], true),
         "Lavender" => ([233, 225, 249], true),
+        "Lagoon" => ([5, 23, 27], false),
+        "Dusk" => ([18, 17, 31], false),
+        "Storm" => ([15, 19, 22], false),
+        "Venom" => ([10, 6, 18], false),
+        "Peach" => ([250, 228, 215], true),
+        "Paper" => ([238, 236, 230], true),
         "Frost" => ([236, 238, 243], true),
         "Sand" => ([239, 230, 216], true),
         _ => ([8, 8, 10], false),

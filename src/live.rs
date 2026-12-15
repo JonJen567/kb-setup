@@ -2,9 +2,11 @@
 //! open programs. Each is only watched while something needs it.
 use crate::color::{self, vivid, Rgb};
 use crate::picture::pick;
+use crate::screen::{self, Place, Screen};
 use crate::state::Needs;
-use crate::util::{lock, now, sleep, spawn, stem};
+use crate::util::{lock, now, sleep, spawn, stem, Res};
 use crate::{sound, win};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -18,8 +20,11 @@ use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, PeekMessageW, PostThr
 /// takes over two seconds, far slower than anything that counts as flashing.
 const MOVIE_SECONDS: f64 = 1.2;
 const MOVIE_LIMIT: f64 = 110.0;
+/// The Screen effect follows at once, and only smooths what would otherwise flicker.
+const SCREEN_SECONDS: f64 = 0.07;
 const PROGRAMS_EVERY: u64 = 2000;
-/// Copying the screen is the dear part, and Movie glides for over a second anyway, so alone it only looks every fourth turn.
+const SCREENS_EVERY: u64 = 5000;
+/// Movie glides for over a second anyway, so alone it only looks at the screen every fourth turn.
 const MOVIE_TURNS: u32 = 4;
 
 pub fn glide(from: Rgb, to: Rgb, seconds: f64) -> Rgb {
@@ -31,7 +36,7 @@ pub fn glide(from: Rgb, to: Rgb, seconds: f64) -> Rgb {
 #[derive(Default)]
 struct Seen {
     now: color::Live, // twelve colours left to right, the same much slower, and the sound level from 0 to 1
-    slow: f64, // the sound level smoothed, for Hue
+    held: f64, // the sound level for lamps that are told one by one: up with the beat, and down slowly enough that each hears of it
     peak: f64, // recent loudest, so quiet music still moves the lights
     hues: Vec<i32>,
     film: Vec<Rgb>, // the colours Movie is gliding to
@@ -46,14 +51,18 @@ pub struct Live {
     audio: AtomicU64,
     keys: Mutex<Option<(u32, JoinHandle<()>)>>,
     programs: Mutex<(u64, Option<Vec<String>>)>,
+    places: Mutex<(u64, Vec<Place>)>,
+    follow: Mutex<String>, // the id of the screen that Screen and Movie follow, empty for the main one
     pub error: Mutex<Option<String>>,
     pub on_key: OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl Live {
+    #[cfg(test)]
+    pub fn pretend(&self, level: f64) { lock(&self.seen).take_sound(level); }
     pub fn readings(&self) -> color::Live { lock(&self.seen).now.clone() }
-    /// For lamps that are too slow for single beats.
-    pub fn calm_readings(&self) -> color::Live { let s = lock(&self.seen); color::Live { level: s.slow, ..s.now.clone() } }
+    /// For lamps that are told one by one.
+    pub fn held_readings(&self) -> color::Live { let s = lock(&self.seen); color::Live { level: s.held, ..s.now.clone() } }
 
     pub fn idle(&self) -> u64 { if lock(&self.needs).idle { win::idle_seconds() } else { 0 } }
 
@@ -63,6 +72,28 @@ impl Live {
         let mut known = lock(&self.programs);
         if known.1.is_none() || now() >= known.0 + PROGRAMS_EVERY { *known = (now(), Some(win::programs())); }
         known.1.clone()
+    }
+
+    /// The screens of this PC, looked up now and then.
+    fn places(&self) -> Vec<Place> {
+        let mut known = lock(&self.places);
+        if known.1.is_empty() || now() >= known.0 + SCREENS_EVERY { *known = (now(), screen::places()); }
+        known.1.clone()
+    }
+    pub fn followed(&self) -> String { lock(&self.follow).clone() }
+    /// As it was saved, also when that screen is not connected now.
+    pub fn remember(&self, id: &str) { *lock(&self.follow) = id.into(); }
+    pub fn follow(&self, id: &str) -> Res<()> {
+        let all = self.places();
+        let place = all.iter().find(|p| p.id == id).ok_or("This screen is not connected")?;
+        self.remember(if place.main { "" } else { id }); // the main one stays the main one, whichever that is
+        Ok(())
+    }
+    /// For the page: what there is to choose from, and what they follow now.
+    pub fn screens(&self) -> Value {
+        let (all, follow) = (self.places(), self.followed());
+        let list: Vec<Value> = all.iter().zip(screen::names(&all)).map(|(p, name)| json!({ "id": p.id, "name": name })).collect();
+        json!({ "all": list, "now": screen::chosen(&all, &follow).map(|p| p.id.clone()), "gone": !follow.is_empty() && !all.iter().any(|p| p.id == follow) })
     }
 
     pub fn need(self: &Arc<Self>, needs: Needs) {
@@ -75,7 +106,7 @@ impl Live {
         if needs.audio != had.audio {
             let turn = self.audio.fetch_add(1, Ordering::SeqCst) + 1;
             let me = self.clone();
-            if needs.audio { spawn(move || me.watch_audio(turn)); } else { let mut s = lock(&self.seen); s.now.level = 0.0; s.slow = 0.0; }
+            if needs.audio { spawn(move || me.watch_audio(turn)); } else { let mut s = lock(&self.seen); s.now.level = 0.0; s.held = 0.0; }
         }
         if needs.keys != had.keys { self.watch_keys(needs.keys); }
         if !needs.programs { lock(&self.programs).1 = None; }
@@ -84,30 +115,41 @@ impl Live {
 
     fn watch_screen(&self, turn: u64) {
         // Windows can refuse a copy, for example while the PC is locked or a monitor changes. Then try again from the start.
-        let (mut screen, mut failing, mut skip) = (None, false, 0);
+        let (mut screen, mut failing, mut skip, mut failures, mut since) = (None, false, 0, 0, 0);
+        let mut place = None;
         while self.screen.load(Ordering::SeqCst) == turn {
+            let wanted = screen::chosen(&self.places(), &lock(&self.follow)).cloned();
+            if wanted != place { (place, screen, skip) = (wanted, None, 0); } // another one was chosen, plugged in or moved
             if skip > 0 && !lock(&self.needs).quick {
                 skip -= 1;
                 let mut s = lock(&self.seen);
                 if self.screen.load(Ordering::SeqCst) != turn { return; }
                 s.glide_on(now());
                 drop(s);
-                sleep(70);
+                sleep(40);
                 continue;
             }
             skip = MOVIE_TURNS - 1;
-            if screen.is_none() { screen = win::Screen::new(); }
-            let pixels = screen.as_ref().and_then(win::Screen::copy);
-            if pixels.is_none() != failing {
+            // What kept the graphics card from answering may be over, such as a locked PC. Its way costs much less, so it gets one try a minute.
+            if matches!(screen, Some(Screen::Points(..))) && now() > since + 60_000 { (screen, failures) = (None, 3); }
+            if screen.is_none() { (screen, since) = (place.as_ref().and_then(|p| Screen::new(p, failures > 3)), now()); }
+            let pixels = screen.as_mut().and_then(Screen::copy);
+            if pixels.is_none() != failing && failures != 3 { // the one try a minute is not worth a word
                 failing = !failing;
                 eprintln!("{} Screen colours {}", win::clock().0, if failing { format!("stopped: {}", std::io::Error::last_os_error()) } else { "are back".into() });
             }
-            let Some(pixels) = pixels else { (screen, skip) = (None, 0); sleep(500); continue };
+            let Some(pixels) = pixels else {
+                failures += 1;
+                (screen, skip) = (None, 0);
+                sleep(if failures == 1 || failures == 4 { 20 } else { 500 }); // a game that takes the whole screen ends it once, so start again right away. After 4 comes the older way
+                continue;
+            };
+            failures = 0;
             let mut s = lock(&self.seen);
             if self.screen.load(Ordering::SeqCst) != turn { return; }
             s.take_screen(&pixels, now());
             drop(s);
-            sleep(70);
+            sleep(if matches!(screen, Some(Screen::Card(_))) { 40 } else { 70 }); // the older way costs much more
         }
     }
 
@@ -174,10 +216,11 @@ impl Seen {
         let (raw, hues) = pick(pixels, &self.hues);
         self.hues = hues;
         self.film = raw.iter().map(|rgb| vivid(*rgb, 1.4, 0.75)).collect();
+        let k = 1.0 - (-(at.saturating_sub(self.at) as f64) / 1000.0 / SCREEN_SECONDS).exp();
         self.glide_on(at);
-        let now: Vec<Rgb> = raw.iter().map(|rgb| vivid(*rgb, 1.7, 0.5)).collect();
+        let now: Vec<Rgb> = raw.iter().map(|rgb| vivid(*rgb, 1.7, 0.65)).collect(); // a dark scene stays dark
         self.now.screen = Some(match &self.now.screen {
-            Some(old) => old.iter().zip(&now).map(|(a, b)| std::array::from_fn(|k| a[k] + (b[k] - a[k]) * 0.45)).collect(),
+            Some(old) => old.iter().zip(&now).map(|(a, b)| std::array::from_fn(|c| a[c] + (b[c] - a[c]) * k)).collect(),
             None => now,
         });
     }
@@ -185,7 +228,7 @@ impl Seen {
     fn take_sound(&mut self, peak: f64) {
         self.peak = peak.max(0.05).max(self.peak * 0.998);
         self.now.level = (peak / self.peak).powf(1.6).max(self.now.level * 0.82); // jump up, fall back gently
-        self.slow += (self.now.level - self.slow) * 0.12;
+        self.held = self.now.level.max(self.held * 0.92);
     }
 }
 

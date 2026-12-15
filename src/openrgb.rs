@@ -25,6 +25,7 @@ const DATA: u32 = 1;
 const VERSION: u32 = 40;
 const NAME: u32 = 50;
 const LIST_CHANGED: u32 = 100;
+const RESIZE: u32 = 1000;
 const LEDS: u32 = 1050;
 const MODE: u32 = 1101;
 const PER_LED: u32 = 1; // how a mode takes its colours
@@ -61,7 +62,11 @@ pub fn mode_data(mode: &Mode, colors: &[Rgb]) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct Mode { pub index: u32, pub name: String, flags: u32, color_mode: u32, pub colors: usize, raw: Vec<u8> }
 #[derive(Debug)]
-pub struct Description { kind: u32, pub name: String, serial: String, location: String, active: i32, pub modes: Vec<Mode>, leds: usize, pub places: Vec<f64>, pub zones: Vec<(String, usize)> } // a zone: its name and how many lights it has
+pub struct Description { kind: u32, pub name: String, serial: String, location: String, active: i32, pub modes: Vec<Mode>, leds: usize, pub places: Vec<f64>, pub zones: Vec<Zone> }
+
+/// A part of a device, such as a fan or a strip. Where least and most differ, people set how many lights it has.
+#[derive(Debug)]
+pub struct Zone { pub name: String, pub count: usize, least: usize, most: usize }
 
 struct Parts<'a> { data: &'a [u8], at: usize }
 impl<'a> Parts<'a> {
@@ -106,9 +111,9 @@ pub fn parse(data: &[u8], protocol: u32) -> Res<Description> {
     let (mut places, mut zones) = (Vec::new(), Vec::new());
     for _ in 0..p.short()? {
         let zone = p.text()?;
-        p.take(12)?; // type, least and most lights
-        let count = p.long()? as usize;
-        if count > 65535 { return Err("OpenRGB sent a message that makes no sense".into()); }
+        p.take(4)?; // type
+        let (least, most, count) = (p.long()? as usize, p.long()? as usize, p.long()? as usize);
+        if count + places.len() > 65535 { return Err("OpenRGB sent a message that makes no sense".into()); }
         let length = p.short()?;
         let mut map = Parts { data: p.take(length)?, at: 0 };
         let mut xs: Vec<f64> = (0..count).map(|i| if count > 1 { i as f64 / (count - 1) as f64 } else { 0.5 }).collect();
@@ -120,7 +125,7 @@ pub fn parse(data: &[u8], protocol: u32) -> Res<Description> {
             }
         }
         places.extend(xs);
-        zones.push((zone, count));
+        zones.push(Zone { name: zone, count, least, most });
     }
     let leds = p.short()?;
     places.resize(leds, 0.5);
@@ -160,18 +165,34 @@ pub fn pieces(c: &Description, mode: &Mode) -> Vec<Piece> {
     let whole = || vec![Piece { name: c.name.clone(), leds: (0..c.leds).collect(), zone: None }];
     if !matches!(c.kind, 0 | 3 | 4 | 15) || !is_live(mode) || mode.color_mode != PER_LED { return whole(); }
     let (mut parts, mut rest, mut at) = (Vec::<Piece>::new(), Vec::new(), 0);
-    for (n, (name, count)) in c.zones.iter().enumerate() {
+    for (n, Zone { name, count, .. }) in c.zones.iter().enumerate() {
         let leds: Vec<usize> = (at..at + count).filter(|i| *i < c.leds).collect();
         at += count;
         if leds.len() < 2 { rest.extend(leds); continue; }
         let mut name = if name.trim().is_empty() { format!("Part {}", n + 1) } else { name.trim().to_string() };
-        let same = c.zones[..n].iter().filter(|z| z.0.trim() == name && z.1 > 1).count();
+        let same = c.zones[..n].iter().filter(|z| z.name.trim() == name && z.count > 1).count();
         if same > 0 { name = format!("{name} {}", same + 1); }
         parts.push(Piece { name: if name.contains(&c.name) { name } else { format!("{name} \u{b7} {}", c.name) }, leds, zone: Some(n) });
     }
     rest.extend(at..c.leds); // lights that are in no zone
     if !rest.is_empty() { parts.push(Piece { name: c.name.clone(), leds: rest, zone: None }); }
     if parts.len() < 2 { whole() } else { parts }
+}
+
+/// A connector where people plug in strips and fans themselves, so only they know how many lights are on it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Connector { pub id: String, pub name: String, number: u32, zone: usize, pub count: usize, pub least: usize, pub most: usize }
+
+/// Also on a controller that has no lights at all yet. The number is part of the id, so an order never reaches another device.
+pub fn connectors(number: u32, c: &Description) -> Vec<Connector> {
+    if !matches!(c.kind, 0 | 3 | 4 | 15) { return Vec::new(); }
+    c.zones.iter().enumerate().filter(|(_, z)| z.most > z.least).map(|(zone, z)| {
+        let own = z.name.trim();
+        let (all, before) = (c.zones.iter().filter(|o| o.name.trim() == own).count(), c.zones[..zone].iter().filter(|o| o.name.trim() == own).count());
+        let name = if own.is_empty() { format!("Part {}", zone + 1) } else if all > 1 { format!("{own} {}", before + 1) } else { own.into() };
+        Connector { id: format!("{}-{number}-{zone}", slug(&format!("{} {}", c.name, c.serial), 50)), name: if name.contains(&c.name) { name } else { format!("{name} \u{b7} {}", c.name) },
+            number, zone, count: z.count, least: z.least, most: z.most }
+    }).collect()
 }
 
 // Modes other than Direct may be written to the device's memory each time, which wears it out.
@@ -205,7 +226,7 @@ impl Part {
 }
 
 /// The same, in the form the engine drives.
-pub struct RgbDevice { part: Arc<Mutex<Part>>, link: Arc<Link> }
+pub struct RgbDevice { part: Arc<Mutex<Part>>, link: Arc<Link>, still: bool }
 
 /// How a part joins the lights: `nth` of `of` parts.
 fn describe(id: &str, name: &str, c: &Description, live: bool, leds: &[usize], nth: usize, of: usize) -> (Info, Vec<(usize, usize)>) {
@@ -223,6 +244,7 @@ fn describe(id: &str, name: &str, c: &Description, live: bool, leds: &[usize], n
 }
 
 impl Device for RgbDevice {
+    fn holds(&mut self, still: bool) { self.still = still; }
     fn connect(&mut self) -> Res<()> {
         let mut part = lock(&self.part);
         part.written = None;
@@ -239,6 +261,7 @@ impl Device for RgbDevice {
             let mut hub = lock(&shared);
             if !hub.ready { return Err(GONE.into()); }
             if !hub.live {
+                if !self.still { return Ok(()); } // each write wears its memory a little, and a sunrise would be hundreds
                 if part.written.as_deref() == Some(colors) { return Ok(()); }
                 match &part.waiting {
                     Some((same, since)) if same == colors => if now() - since < STEADY { return Ok(()); },
@@ -306,6 +329,8 @@ pub struct OpenRgb {
     together: AtomicBool, // every device one light, also those with several fans or strips
     several: AtomicBool, // whether there is such a device
     names: Mutex<Value>, // those someone gave, by id
+    connectors: Mutex<Vec<Connector>>,
+    fresh: AtomicBool, // false while the numbers of the devices may have changed
 }
 
 /// Reading from the server, for one connection.
@@ -386,7 +411,7 @@ impl Session<'_> {
 impl OpenRgb {
     pub fn new(add: Add, drop: Drop, port: u16) -> OpenRgb {
         OpenRgb { add, drop, port, link: Arc::default(), devices: Mutex::default(), connected: AtomicBool::new(false), skipped: Mutex::default(), stopped: AtomicBool::new(false),
-            together: AtomicBool::new(false), several: AtomicBool::new(false), names: Mutex::new(json!({})) }
+            together: AtomicBool::new(false), several: AtomicBool::new(false), names: Mutex::new(json!({})), connectors: Mutex::default(), fresh: AtomicBool::new(false) }
     }
     /// Takes back what `saved` gave.
     pub fn remember(&self, saved: &Value) {
@@ -398,19 +423,37 @@ impl OpenRgb {
     pub fn keep_together(&self, yes: bool) { if self.together.swap(yes, Ordering::Relaxed) != yes { CHANGES.fetch_add(1, Ordering::Relaxed); } }
     pub fn rename(&self, id: &str, name: &str) { if id.starts_with("rgb-") { lock(&self.names)[id] = name.into(); } }
 
+    /// How many lights are on a connector. OpenRGB remembers it, but does not check it.
+    pub fn resize(&self, id: &str, count: u64) -> Res<()> {
+        if !self.connected() || !self.fresh.load(Ordering::Relaxed) { return Err("OpenRGB is not ready. Try again in a moment".into()); }
+        let mut all = lock(&self.connectors);
+        let one = all.iter_mut().find(|c| c.id == id).ok_or("This connector is not there any more")?;
+        let count = usize::try_from(count).ok().filter(|n| (one.least..=one.most).contains(n)).ok_or_else(|| format!("Choose a number from {} to {}", one.least, one.most))?;
+        self.link.send(one.number, RESIZE, &[(one.zone as u32).to_le_bytes(), (count as u32).to_le_bytes()].concat());
+        one.count = count;
+        CHANGES.fetch_add(1, Ordering::Relaxed); // the list is read again
+        Ok(())
+    }
+
     pub fn connected(&self) -> bool { self.connected.load(Ordering::Relaxed) }
     /// How many devices it gives us.
     pub fn count(&self) -> usize { lock(&self.devices).iter().filter(|d| lock(&lock(&d.part).hub).ready).count() }
+    /// Whether it is worth keeping it running.
+    pub fn useful(&self) -> bool { self.count() > 0 || !lock(&self.connectors).is_empty() }
     pub fn snapshot(&self) -> Value { json!({ "connected": self.connected.load(Ordering::Relaxed), "skipped": *lock(&self.skipped),
-        "several": self.several.load(Ordering::Relaxed), "together": self.together.load(Ordering::Relaxed) }) }
-    fn unready(&self) { for d in lock(&self.devices).iter() { lock(&lock(&d.part).hub).ready = false; } }
+        "several": self.several.load(Ordering::Relaxed), "together": self.together.load(Ordering::Relaxed),
+        "connectors": lock(&self.connectors).iter().map(|c| json!({ "id": c.id, "name": c.name, "count": c.count, "least": c.least, "most": c.most })).collect::<Vec<_>>() }) }
+    fn unready(&self) { self.fresh.store(false, Ordering::Relaxed); for d in lock(&self.devices).iter() { lock(&lock(&d.part).hub).ready = false; } }
 
     fn take(&self, list: &[Description]) {
         let (mut taken, mut bases) = (HashSet::new(), HashSet::new()); // the lights there are now, and the devices they are on
-        let (mut skipped, mut several) = (Vec::new(), false);
+        let (mut skipped, mut several, mut connected) = (Vec::new(), false, Vec::new());
         let mut devices = lock(&self.devices);
         for (number, c) in list.iter().enumerate() {
-            if is_ours(kind_of(c.kind), &c.name, &c.location) || c.leds == 0 { continue; }
+            crate::devices::note_openrgb(&c.location);
+            if is_ours(kind_of(c.kind), &c.name, &c.location) { continue; }
+            if pick_mode(&c.modes).is_some() { connected.extend(connectors(number as u32, c)); }
+            if c.leds == 0 { continue; }
             let Some(mode) = pick_mode(&c.modes) else { skipped.push(c.name.clone()); continue };
             let base = id_of(c, &bases);
             bases.insert(base.clone());
@@ -442,7 +485,7 @@ impl OpenRgb {
                 } else {
                     let (info, part) = (Arc::new(Mutex::new(info)), Arc::new(Mutex::new(Part { id: id.clone(), hub: hub.clone(), map, written: None, waiting: None })));
                     devices.push(Known { id, base: base.clone(), info: info.clone(), part: part.clone() });
-                    (self.add)(info, Box::new(RgbDevice { part, link: self.link.clone() }));
+                    (self.add)(info, Box::new(RgbDevice { part, link: self.link.clone(), still: false }));
                 }
             }
         }
@@ -453,6 +496,8 @@ impl OpenRgb {
             stays
         });
         *lock(&self.skipped) = skipped;
+        *lock(&self.connectors) = connected;
+        self.fresh.store(true, Ordering::Relaxed);
         self.several.store(several, Ordering::Relaxed);
         self.connected.store(true, Ordering::Relaxed);
     }
@@ -527,7 +572,7 @@ impl Program {
         loop {
             if *lock(&self.wanted) != Some(false) && self.file().is_some() && !rgb.connected() && self.start().is_ok() {
                 sleep(FIRST_LOOK);
-                if lock(&self.child).is_some() && rgb.connected() && rgb.count() == 0 {
+                if lock(&self.child).is_some() && rgb.connected() && !rgb.useful() {
                     self.stop();
                     *lock(&self.wanted) = Some(false);
                     *lock(&self.error) = Some("It found no other lights on this PC, so it was stopped".into());

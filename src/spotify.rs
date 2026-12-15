@@ -33,14 +33,14 @@ struct Now {
     sent: Option<Res<()>>,
 }
 
-pub struct Spotify { now: Mutex<Now>, done: Condvar, redirect: String, save: Box<dyn Fn() + Send + Sync>, web: Web }
+pub struct Spotify { now: Mutex<Now>, done: Condvar, redirect: String, save: Box<dyn Fn() + Send + Sync>, web: Web, renewing: Mutex<()> }
 
 impl Spotify {
     pub fn new(saved: Value, redirect: String, save: Box<dyn Fn() + Send + Sync>) -> Spotify {
         Self::with(saved, redirect, save, Box::new(|method, url, headers, body| fetch(method, url, headers, body, Duration::from_secs(8), 1 << 20)))
     }
     fn with(saved: Value, redirect: String, save: Box<dyn Fn() + Send + Sync>, web: Web) -> Spotify {
-        Spotify { now: Mutex::new(Now { saved, ..Default::default() }), done: Condvar::new(), redirect, save, web }
+        Spotify { now: Mutex::new(Now { saved, ..Default::default() }), done: Condvar::new(), redirect, save, web, renewing: Mutex::default() }
     }
 
     pub fn saved(&self) -> Value { lock(&self.now).saved.clone() }
@@ -100,7 +100,7 @@ impl Spotify {
         let got: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
         if !(200..300).contains(&answer.code) {
             if got["error"] == "invalid_grant" {
-                if fields[0].1 == "refresh_token" { self.forget(); } // ends after six months
+                if fields[0].1 == "refresh_token" && lock(&self.now).saved["refresh"] == fields[1].1 { self.forget(); } // ends after six months
                 return Err("Connect Spotify again".into());
             }
             return Err(format!("Spotify refused the sign-in: {}", got["error_description"].as_str().or(got["error"].as_str()).map_or(answer.code.to_string(), str::to_string)));
@@ -111,11 +111,14 @@ impl Spotify {
     }
 
     fn call(&self, method: &str, path: &str) -> Res<Value> {
-        let (access, saved, quiet_until) = { let now = lock(&self.now); (now.access.clone(), now.saved.clone(), now.quiet_until) };
-        if now() < quiet_until { return Err("Spotify asked for a pause".into()); }
-        let token = match access.filter(|(_, until)| now() <= *until) {
-            Some((token, _)) => token,
+        if now() < lock(&self.now).quiet_until { return Err("Spotify asked for a pause".into()); }
+        let fresh = || lock(&self.now).access.clone().filter(|(_, until)| now() <= *until).map(|(token, _)| token);
+        let token = match fresh() {
+            Some(token) => token,
             None => {
+                let _turn = lock(&self.renewing); // each key to renew with works once, so one at a time
+                if let Some(token) = fresh() { return self.with_token(method, path, &token); }
+                let saved = lock(&self.now).saved.clone();
                 let refresh = saved["refresh"].as_str().unwrap_or("");
                 let got = self.ask(&[("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", saved["clientId"].as_str().unwrap_or(""))])?;
                 if let Some(newer) = got["refresh_token"].as_str().filter(|n| *n != refresh) {
@@ -125,6 +128,10 @@ impl Spotify {
                 got["access_token"].as_str().unwrap_or("").to_string()
             }
         };
+        self.with_token(method, path, &token)
+    }
+
+    fn with_token(&self, method: &str, path: &str, token: &str) -> Res<Value> {
         let answer = (self.web)(method, &format!("{API}{path}"), &[("Authorization", &format!("Bearer {token}"))], "")?;
         let body: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
         if (200..300).contains(&answer.code) { return Ok(body); }
@@ -201,6 +208,24 @@ mod tests {
             let (code, body) = answer(method, url, body);
             Ok(Answer { code, headers: vec![("retry-after".into(), "7".into())], body: body.to_string().into_bytes() })
         }))), seen)
+    }
+
+    #[test]
+    fn two_questions_at_once_renew_only_once() {
+        let good = Mutex::new((1, "r1".to_string())); // each key to renew with works one time
+        let (s, seen) = fake(json!({ "clientId": "c", "refresh": "r1" }), move |_, url, body| {
+            if !url.ends_with("/api/token") { return (200, json!({ "device": { "type": "Computer", "volume_percent": 55 } })); }
+            let given = body.split('&').find_map(|f| f.strip_prefix("refresh_token=")).unwrap_or("").to_string();
+            std::thread::sleep(Duration::from_millis(60));
+            let mut good = lock(&good);
+            if good.1 != given { return (400, json!({ "error": "invalid_grant" })); }
+            *good = (good.0 + 1, format!("r{}", good.0 + 1));
+            (200, json!({ "access_token": "a", "refresh_token": good.1, "expires_in": 3600 }))
+        });
+        std::thread::scope(|all| for _ in 0..4 { all.spawn(|| s.read()); });
+        assert!(s.connected(), "and nobody has to sign in again");
+        assert_eq!(s.saved()["refresh"], "r2");
+        assert_eq!(lock(&seen).iter().filter(|q| q.1.ends_with("/api/token")).count(), 1);
     }
 
     #[test]

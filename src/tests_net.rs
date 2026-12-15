@@ -138,10 +138,13 @@ fn govee_lamp() {
     let seen = heard.clone();
     spawn(move || {
         let mut buf = [0u8; 1000];
+        let mut asked = 0;
         loop {
             let (n, _) = lamp.recv_from(&mut buf).unwrap();
             let v: Value = serde_json::from_slice(&buf[..n]).unwrap();
             if v["msg"]["cmd"] == "devStatus" {
+                asked += 1;
+                if asked == 1 { continue; } // the first question gets lost
                 let answer = lamps::govee_message("devStatus", json!({ "onOff": 1, "brightness": 55, "color": { "r": 9, "g": 8, "b": 7 }, "colorTemInKelvin": 0 }));
                 lamp.send_to(&answer, "127.0.0.1:4002").unwrap();
             } else { lock(&seen).push(v["msg"].clone()); }
@@ -150,6 +153,7 @@ fn govee_lamp() {
     let spec = lamps::meet("govee", "127.0.0.17").unwrap();
     let (_, mut d) = lamps::device(&spec, &no_home()).unwrap();
     d.connect().unwrap();
+    assert_eq!(d.doubt(), "");
     d.send(&[[127.5, 0.0, 0.0]]).unwrap();
     d.release().unwrap();
     wait(|| lock(&heard).len() >= 6);
@@ -238,6 +242,34 @@ fn plugs() {
 
     let _ = web("127.0.0.18:80", |_, path, _| match path { "/cm?cmnd=Power" => (200, r#"{"POWER":"ON"}"#.into()), _ => (404, String::new()) });
     assert_eq!(status(&units(json!([air::meet("plug", "127.0.0.18").unwrap()]), no_home())), json!({ "on": true }));
+    // What hangs on it uses, where the plug measures that. Each make tells it in its own place.
+    let uses = |ip: &str| status(&units(json!([air::meet("plug", ip).unwrap()]), no_home()));
+    let _ = web("127.0.0.31:80", |_, path, _| match path {
+        "/shelly" => (200, r#"{"gen":3,"name":"Heater"}"#.into()),
+        "/rpc/Switch.GetStatus?id=0" => (200, r#"{"id":0,"output":true,"apower":1204.6}"#.into()),
+        _ => (404, "{}".into()),
+    });
+    assert_eq!(uses("127.0.0.31"), json!({ "on": true, "watts": 1204.6 }));
+    let valid = Arc::new(Mutex::new(true));
+    let shared = valid.clone();
+    let _ = web("127.0.0.32:80", move |_, path, _| match path {
+        "/shelly" => (200, r#"{"type":"SHPLG-S"}"#.into()),
+        "/relay/0" => (200, r#"{"ison":true}"#.into()),
+        "/meter/0" => (200, json!({ "power": 8.25, "is_valid": *lock(&shared) }).to_string()),
+        _ => (404, "{}".into()),
+    });
+    assert_eq!(uses("127.0.0.32"), json!({ "on": true, "watts": 8.25 }));
+    *lock(&valid) = false;
+    assert_eq!(uses("127.0.0.32"), json!({ "on": true }), "a meter that does not trust itself is not shown");
+    for (ip, energy, want) in [("127.0.0.33", r#"{"ENERGY":{"Power":42}}"#, json!({ "on": true, "watts": 42.0 })), ("127.0.0.34", r#"{"ENERGY":{"Power":[3,4]}}"#, json!({ "on": true })), ("127.0.0.35", r#"{"ENERGY":{"Power":-5}}"#, json!({ "on": true }))] {
+        let _ = web(&format!("{ip}:80"), move |_, path, _| match path {
+            "/cm?cmnd=Power" => (200, r#"{"POWER":"ON"}"#.into()),
+            "/cm?cmnd=Status%208" => (200, format!(r#"{{"StatusSNS":{energy}}}"#)),
+            _ => (404, String::new()),
+        });
+        assert_eq!(uses(ip), want);
+    }
+
     let _ = web("127.0.0.19:80", |_, _, _| (200, "<html>a router</html>".into()));
     assert!(air::meet("plug", "127.0.0.19").is_err());
 }
@@ -294,4 +326,47 @@ fn who_is_asked_and_who_drives() {
     assert!(!devices::is_ours(Some("keyboard"), "Corsair K70", "HID: \\\\?\\hid#vid_1b1c&pid_1b13"));
     assert!(!devices::is_ours(Some("pc"), "Some memory", "I2C: 0x58"));
     for (ip, home) in [("192.168.1.4", true), ("10.0.0.9", true), ("172.16.3.2", true), ("8.8.8.8", false), ("example.org", false), ("192.168.1", false)] { assert_eq!(util::is_home_ip(ip), home, "{ip}"); }
+}
+
+/// A thing that got a new address from the router is the same thing, and a stranger at its old address is not.
+#[test]
+fn a_new_address_is_followed() {
+    use crate::again::{look, settle, step, Act, Known, Who};
+    let wled = |ip: &str, mac: Value| web(&format!("{ip}:80"), move |_, _, _| (200, json!({ "name": "WLED", "mac": mac, "leds": { "count": 30 } }).to_string()));
+    let _old = wled("127.0.0.41", json!("AA:BB:CC:00:00:01"));
+    let _new = wled("127.0.0.42", json!("aabbcc000002"));
+    let _mute = wled("127.0.0.43", Value::Null);
+    let spec = |ip: &str, number: Value| json!({ "id": "wled-127-0-0-41", "brand": "wled", "ip": ip, "name": "Shelf", "number": number });
+    let nobody = || -> Vec<String> { panic!("one that is where it was is not looked for") };
+
+    assert_eq!(look(&spec("127.0.0.41", Value::Null), nobody), Who::First("aabbcc000001".into()));
+    assert_eq!(look(&spec("127.0.0.41", json!("aabbcc000001")), nobody), Who::Itself);
+    let both = || vec!["127.0.0.43".to_string(), "127.0.0.41".into(), "127.0.0.42".into()];
+    assert_eq!(look(&spec("127.0.0.41", json!("aabbcc000002")), both), Who::Moved("127.0.0.42".into()));
+    assert_eq!(look(&spec("127.0.0.44", json!("aabbcc000002")), both), Who::Moved("127.0.0.42".into()), "nothing is left at the old one");
+    assert_eq!(look(&spec("127.0.0.41", json!("aabbcc000009")), both), Who::Stranger);
+    assert_eq!(look(&spec("127.0.0.44", json!("aabbcc000009")), both), Who::Silent);
+    assert_eq!(look(&spec("127.0.0.43", Value::Null), nobody), Who::Silent, "one that does not tell who it is stays as it is");
+
+    // The same over time. One that works is asked at first and then every ten minutes, and one that is gone is not looked for each time.
+    let (minute, mut k) = (60_000, Known::default());
+    assert_eq!(step(&mut k, &spec("127.0.0.41", Value::Null), true, 1, nobody), Act::Keep("aabbcc000001".into()));
+    assert_eq!(step(&mut k, &spec("127.0.0.44", json!("aabbcc000002")), true, minute, nobody), Act::Nothing, "it works, so it is left in peace");
+    assert_eq!(step(&mut k, &spec("127.0.0.44", Value::Null), false, 2 * minute, nobody), Act::Nothing, "gone, and it never told who it is");
+    let ours = spec("127.0.0.41", json!("aabbcc000002"));   // and another one answers there
+    assert_eq!(step(&mut k, &ours, true, 11 * minute, Vec::new), Act::LeaveAlone);
+    assert_eq!(step(&mut k, &ours, false, 11 * minute + 1000, nobody), Act::Nothing, "already left alone, and looked for a moment ago");
+    assert_eq!(step(&mut k, &ours, false, 12 * minute, both), Act::Start("127.0.0.42".into()));
+    let back = spec("127.0.0.41", json!("aabbcc000001"));
+    assert_eq!(step(&mut k, &spec("127.0.0.41", json!("aabbcc000009")), false, 13 * minute, both), Act::LeaveAlone);
+    assert_eq!(step(&mut k, &back, false, 14 * minute, nobody), Act::Start("127.0.0.41".into()), "it is back where it was");
+    assert_eq!(step(&mut k, &back, false, 15 * minute, nobody), Act::Nothing);
+
+    // Added by hand: the same strip keeps its id and the name its owner gave it, another one at an old address gets its own.
+    let kept = [spec("127.0.0.44", json!("aabbcc000002"))];
+    let again = settle(lamps::meet("wled", "127.0.0.42").unwrap(), &kept);
+    assert_eq!((&again["id"], &again["name"], &again["ip"]), (&json!("wled-127-0-0-41"), &json!("Shelf"), &json!("127.0.0.42")));
+    let other = settle(lamps::meet("wled", "127.0.0.41").unwrap(), &kept);
+    assert_eq!((&other["id"], &other["name"]), (&json!("wled-127-0-0-41-2"), &json!("WLED")));
+    assert_eq!(settle(lamps::meet("wled", "127.0.0.43").unwrap(), &kept)["id"], "wled-127-0-0-43");
 }

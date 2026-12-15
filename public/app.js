@@ -6,9 +6,9 @@ const EFFECT_NAMES = {
   static: 'Solid', breathe: 'Breathe', candle: 'Candle', cycle: 'Cycle', wave: 'Wave', blend: 'Blend', music: 'Music', screen: 'Screen', movie: 'Movie',
 };
 const EFFECT_NOTES = {
-  music: 'The lights pulse with sound from music players and web browsers. Games, calls and other sounds are ignored.',
-  screen: 'The lights follow your main screen quickly, left to right. Good for games. Nothing is recorded.',
-  movie: 'The lights slowly glide along with the film on your main screen. Cuts and flashes are smoothed out. Nothing is recorded.',
+  music: 'Follows sound from music players and web browsers. Games and calls are ignored.',
+  screen: 'Follows your screen quickly, for games. Nothing is recorded.',
+  movie: 'Follows your screen slowly, for films. Cuts and flashes are smoothed out. Nothing is recorded.',
 };
 const OWN = { color: null, brightness: null, effect: null, speed: null, intensity: null, palette: null };
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -17,7 +17,7 @@ const RAINBOW = 'linear-gradient(to right, red, #ff0, lime, cyan, blue, #f0f, re
 
 let data = null;
 let pending = {};      // changes not yet sent
-let sending = false;
+let sending = null;      // the sending that goes on now, which says whether all went well
 let stopped = false;
 let shape = '';        // what the lists were last built from
 let target = 'room';   // 'room', a group id or one light: what the main controls change
@@ -96,13 +96,15 @@ function merge(into, patch) {
 }
 
 // Shows a change at once and sends it. Fast drags are merged into fewer requests.
-async function change(patch) {
+function change(patch) {
   merge(data.state, patch);
   if ([...Object.keys(OWN), 'devices', 'hue'].some((k) => patch[k] !== undefined)) data.state.scene = null;
   merge(pending, patch);
   render();
-  if (sending) return;
-  sending = true;
+  sending ??= sendPending().finally(() => { sending = null; });
+  return sending;
+}
+async function sendPending() {
   try {
     while (Object.keys(pending).length) {
       const body = pending;
@@ -111,7 +113,8 @@ async function change(patch) {
       await new Promise((r) => setTimeout(r, 60));
     }
     banner('');
-  } catch (e) { banner(`Change not applied: ${e.message}`); } finally { sending = false; }
+    return true;
+  } catch (e) { banner(`Change not applied: ${e.message}`); return false; }
 }
 
 const changeLight = (ref, values) => { const [kind, id] = ref.split('/'); return change({ [kind]: { [id]: values } }); };
@@ -150,22 +153,40 @@ async function showScene(id) {
   try { data = await api('/api/scene', { id }); render(); banner(''); } catch (e) { banner(`Scene not shown: ${e.message}`); }
 }
 
+// What was deleted last. Undo puts it back where it was, for as long as the line about it stands.
+let lost = null, lostTimer = 0;
+function showLost() {
+  $('lost').hidden = !lost;
+  if (lost) $('lostText').textContent = `${lost.what} is deleted.`;
+}
+function deleteFrom(list, id, what) {
+  const all = data.state[list], at = all.findIndex((x) => x.id === id);
+  if (at < 0) return;
+  lost = { list, at, what, one: all[at] };
+  clearTimeout(lostTimer); lostTimer = setTimeout(() => { lost = null; showLost(); }, 8000);
+  showLost();
+  change({ [list]: all.filter((x) => x.id !== id) });
+}
+$('lostBack').onclick = () => {
+  const { list, at, one } = lost, now = data.state[list];
+  lost = null; showLost();
+  if (!now.some((x) => x.id === one.id)) change({ [list]: [...now.slice(0, at), one, ...now.slice(at)] });
+};
+
 function buildScenes() {
   const card = (s, saved) => {
     const block = el('span', { className: 'look' });
-    block.style.background = swatchOf(s);
-    const art = el('span', { className: 'art' });
-    art.innerHTML = saved ? SceneArt.own : SceneArt[s.id] || '';   // drawn in scene.js
-    block.append(art);
+    block.style.background = swatchOf(s);   // the scene's own colours
     const button = el('button', { type: 'button', data: { scene: s.id }, onclick: () => showScene(s.id) }, block, el('span', { className: 'label' }, s.name));
     const remove = el('button', { type: 'button', className: 'remove', textContent: 'Delete', aria: { label: `Delete ${s.name}` },
-      onclick: () => change({ scenes: data.state.scenes.filter((x) => x.id !== s.id) }) });
-    return el('div', { className: 'card' }, button, ...(saved ? [remove] : []));
+      onclick: () => deleteFrom('scenes', s.id, s.name) });
+    const share = el('button', { type: 'button', className: 'remove share', textContent: 'Share', aria: { label: `Save ${s.name} as a file` }, onclick: () => shareScene(s) });
+    return el('div', { className: 'card' }, button, ...(saved ? [share, remove] : []));
   };
   $('scenes').replaceChildren(
     ...Scenes.BUILT_IN.map((s) => card(s, false)), ...data.state.scenes.map((s) => card(s, true)),
     el('div', { className: 'card' }, el('button', { type: 'button', id: 'sceneNew',
-      onclick: () => { $('sceneForm').hidden = false; $('sceneName').value = ''; $('sceneName').focus(); } },
+      onclick: () => { noteScene(''); $('sceneForm').hidden = false; $('sceneName').value = ''; $('sceneName').focus(); } },
     el('span', { className: 'look add', textContent: '+', aria: { hidden: true } }), el('span', { className: 'label' }, 'Save this look'))),
   );
 }
@@ -175,8 +196,26 @@ async function saveScene(name) {
   const strip = (lights) => Object.fromEntries(Object.entries(lights).map(([id, { included, ...own }]) => [id, own]));
   const look = Object.fromEntries(Object.keys(OWN).map((k) => [k, state[k]]));
   const scene = { id: crypto.randomUUID(), name, look, devices: strip(state.devices), hue: strip(state.hue) };
-  await change({ scenes: [...state.scenes, scene] });
-  await showScene(scene.id);
+  if (await change({ scenes: [...state.scenes, scene] })) await showScene(scene.id);
+  else { state.scenes = state.scenes.filter((s) => s.id !== scene.id); render(); }
+}
+
+// One scene as a file, to give to someone else or to take from them.
+const noteScene = (words) => { $('sceneNote').textContent = words; $('sceneNote').hidden = !words; };
+async function shareScene({ id, devices, hue }) {
+  const own = Object.keys({ ...devices, ...hue }).length ? ' Colours you gave single lights are not in it.' : '';
+  try { noteScene(`Saved in your Downloads folder as \u201c${(await api('/api/scene/share', { id })).name}\u201d.${own}`); } catch (e) { noteScene(`${e.message}.`); }
+}
+async function addScene(file) {
+  let read = null;
+  try { read = file.size < 1e5 && JSON.parse(await file.text()); } catch { /* said below */ }
+  const { name, look } = (read?.program === 'KB.Setup' && read.scene) || {};
+  if (!name || !look) { noteScene('That file is not a scene from KB.Setup.'); return; }
+  const scene = { id: crypto.randomUUID(), name, look: Object.fromEntries(Object.keys(OWN).map((k) => [k, look[k]])), devices: {}, hue: {} };
+  // Checked before it is shown, as anyone can have written it.
+  try { data = await api('/api/state', { scenes: [...data.state.scenes, scene] }); } catch (e) { noteScene(`${e.message}. The scene was not added.`); return; }
+  $('sceneForm').hidden = true;
+  render(); noteScene(`\u201c${name}\u201d was added.`);
 }
 
 /* ---- Schedule ---- */
@@ -188,26 +227,46 @@ function dayText(days) {
   if (key === '06') return 'Weekends';
   return WEEK.filter((d) => days.includes(d)).map((d) => DAYS[d]).join(', ');
 }
+const SHIFTS = [[-60, '1 hour before'], [-30, '30 min before'], [-15, '15 min before'], [0, 'At that moment'], [15, '15 min after'], [30, '30 min after'], [60, '1 hour after']];
+// What follows the sun shows today's time, and a dash while the town is not known or there is no sunset today.
+// Where the sun stays down all day both are at noon, and nothing happens at sunrise.
+function timeOf(s) {
+  if (!s.sun) return s.time;
+  if (!data.sun[s.sun] || (s.sun === 'up' && data.sun.up === data.sun.down)) return '–';
+  const [h, m] = data.sun[s.sun].split(':').map(Number);
+  const at = (h * 60 + m + (s.shift || 0) + 1440) % 1440;
+  return `${String(Math.floor(at / 60)).padStart(2, '0')}:${String(at % 60).padStart(2, '0')}`;
+}
+function sunText({ sun, shift }) {
+  if (!sun) return '';
+  const name = sun === 'up' ? 'Sunrise' : 'Sunset';
+  const moved = shift ? (SHIFTS.find(([m]) => m === shift)?.[1] || `${Math.abs(shift)} min ${shift < 0 ? 'before' : 'after'}`).toLowerCase() : '';
+  return `${moved ? `${moved.charAt(0).toUpperCase()}${moved.slice(1)} ${name.toLowerCase()}` : name}${data.sun.place ? '' : ', waits until you choose your town'}. `;
+}
 function timerText({ days, action, fade }) {
   const what = { on: 'Turn on', off: 'Turn off' }[action] || allScenes().find((s) => s.id === action)?.name || 'Deleted scene';
   return [what, `${dayText(days)}${fade ? `, fading over ${fade} min` : ''}`];
 }
 
 function buildTimers() {
-  const list = [...data.state.schedule].sort((a, b) => a.time.localeCompare(b.time));
+  const list = [...data.state.schedule].sort((a, b) => timeOf(a).localeCompare(timeOf(b)));
   $('timers').replaceChildren(...(list.length ? list.map((s) => {
     const [what, when] = timerText(s);
-    const on = el('input', { type: 'checkbox', className: 'switch', checked: s.enabled, aria: { label: `${s.time} ${what}` },
+    const on = el('input', { type: 'checkbox', className: 'switch', checked: s.enabled, aria: { label: `${timeOf(s)} ${what}` },
       onchange: () => change({ schedule: data.state.schedule.map((x) => (x.id === s.id ? { ...x, enabled: on.checked } : x)) }) });
-    return el('div', { className: `row${s.enabled ? '' : ' quietrow'}` }, el('span', { className: 'time' }, s.time),
-      el('div', { className: 'name' }, what, el('small', {}, when)),
-      el('button', { type: 'button', className: 'small', textContent: 'Edit', aria: { label: `Edit ${s.time}` }, onclick: () => editTimer(s) }), on);
-  }) : [el('p', { className: 'note', textContent: 'Nothing scheduled. Add a time to wake up to a slow sunrise or have the lights go off at night.' })]));
+    return el('div', { className: `row${s.enabled ? '' : ' quietrow'}` }, el('span', { className: 'time' }, timeOf(s)),
+      el('div', { className: 'name' }, what, el('small', {}, sunText(s) + when)),
+      el('button', { type: 'button', className: 'small', textContent: 'Edit', aria: { label: `Edit ${timeOf(s)}` }, onclick: () => editTimer(s) }), on);
+  }) : [el('p', { className: 'note', textContent: 'Nothing scheduled. Add a time to wake up to a slow sunrise or have the lights go off at night. The PC must be on and awake then.' })]));
 }
 
 function editTimer(s) {
   timer = s || { id: crypto.randomUUID(), enabled: true, time: '07:00', days: [1, 2, 3, 4, 5], action: 'on', fade: 20 };
+  $('timerWhen').value = timer.sun || '';
   $('timerTime').value = timer.time;
+  $('timerShift').value = timer.shift || 0;
+  if (!$('timerShift').value) $('timerShift').value = 0;
+  askTown = false;
   $('timerAction').replaceChildren(...[['on', 'Turn on'], ['off', 'Turn off'], ...allScenes().map((x) => [x.id, x.name])]
     .map(([value, textContent]) => el('option', { value, textContent })));
   $('timerAction').value = timer.action;
@@ -217,7 +276,30 @@ function editTimer(s) {
   $('timerDelete').hidden = !s;
   $('timerError').hidden = true;
   render();
-  $('timerTime').focus();
+  $(timer.sun ? 'timerWhen' : 'timerTime').focus();
+}
+
+// The part of the form that goes with a clock time, or with the sun.
+let askTown = false, whenShown = '';
+function showWhen() {
+  const sun = $('timerWhen').value, { place, up, down } = data.sun;
+  const now = JSON.stringify([sun, data.sun, askTown]);
+  if (now === whenShown) return; // or the button in it would lose the focus
+  whenShown = now;
+  $('timerTimeField').hidden = !!sun;
+  $('timerTime').required = !sun; // or the browser refuses a form whose empty field cannot be seen
+  $('timerShiftField').hidden = !sun;
+  $('timerTown').hidden = !sun;
+  $('townForm').hidden = !!place && !askTown;
+  $('townNote').replaceChildren(...(place && !askTown ? [up && up === down ? `${place}: the sun does not rise today. Sunset counts as ${down}. ` : up ? `${place}: the sun rises at ${up} and sets at ${down} today. ` : `${place}: the sun does not set today. `,
+    el('button', { type: 'button', className: 'link', textContent: 'Change town', onclick: () => { askTown = true; showWhen(); $('townName').focus(); } })]
+    : ['The name is sent to open-meteo.com once, to learn where it is. The rest is worked out on this PC.']));
+}
+async function findTown() {
+  $('townFind').disabled = true;
+  $('timerError').hidden = true;
+  try { data = await api('/api/place', { name: $('townName').value }); askTown = false; render(); } catch (e) { say('timerError', e); }
+  $('townFind').disabled = false;
 }
 
 /* ---- Lists ---- */
@@ -252,7 +334,8 @@ function buildLists() {
     el('span', { className: 'kind' }, deviceIcon(d)),
     el('div', { className: 'name' }, d.name, el('small', { data: { status: d.id } })),
     ...controls(`devices/${d.id}`, d.name), finer(`devices/${d.id}`, d.name))));
-  if (!data.devices.length) $('devices').append(el('p', { className: 'note', textContent: 'No lights found yet. Add yours on the Setup page.' }));
+  if (!data.devices.length) $('devices').append(el('div', { className: 'empty' }, el('p', { className: 'note', textContent: 'KB.Setup found no lights it can steer. It can search for lamps, learn a keyboard or mouse, and use OpenRGB for parts inside the PC.' }),
+    el('button', { type: 'button', className: 'small', textContent: 'Add lights', onclick: () => { setupPart = 'devices'; document.querySelector('[data-tab="setup"]').click(); } })));
 
   const { lights, paired, error } = data.hue;
   const used = usedLamps();
@@ -335,12 +418,50 @@ function buildPicture() {
     ac: units().some((u) => u.kind === 'ac'), fan: units().some((u) => u.kind === 'fan'), vent: !!data.fan.ip });
 }
 
+// The keyboard keeps its place when something is drawn again, hidden or taken away: on the same thing, else on what came
+// in its place, else in the same card, else on the page in the menu. Never on a button that takes something away.
+const PRESSABLE = 'a[href], button, summary, input, select, textarea, [tabindex="0"]', TAKES_AWAY = /^(remove|delete|forget|disconnect|empty)/i;
+const signOf = (e) => e.id || e.getAttribute('aria-label') || `${e.tagName} ${e.textContent}`;
+const onPage = (e) => e.isConnected && e.getClientRects().length > 0;
+let keysOn = null, byKey = false;
+document.addEventListener('keydown', (e) => {
+  byKey = true;
+  if (e.repeat && e.key === 'Enter' && e.target.tagName !== 'TEXTAREA') e.preventDefault(); // held down it counts once, so it never answers "Press again"
+}, true);
+document.addEventListener('pointerdown', (e) => { byKey = false; if (!e.target.closest(PRESSABLE)) keysOn = null; }, true);
+document.addEventListener('focusin', ({ target }) => {
+  const home = target.parentElement?.closest('[id]') || document.body;
+  let row = target;
+  while (row.parentElement && row.parentElement !== home) row = row.parentElement;
+  keysOn = { target, home, sign: signOf(target), row: [...home.children].indexOf(row), item: target.closest('.item') };
+});
+function holdPlace() {
+  if (!keysOn) return;
+  const { target, sign, item } = keysOn, at = document.activeElement;
+  if (onPage(target) && target.disabled) { keysOn.busy = true; return; } // it gets the keyboard back when it is done
+  if (at !== document.body && at !== target) return;
+  if (onPage(target) && !keysOn.busy) { if (at !== target) keysOn = null; return; } // left on purpose
+  const home = keysOn.home.isConnected ? keysOn.home : $(keysOn.home.id), row = home?.children[Math.min(keysOn.row, home.children.length - 1)];
+  const same = home ? [...home.querySelectorAll(PRESSABLE)].filter((e) => signOf(e) === sign && onPage(e)) : [];
+  let to = same.find((e) => row?.contains(e)) || same[0];
+  if (to?.disabled) return;
+  if (!to && byKey) {
+    const first = (box) => box && [...box.querySelectorAll(PRESSABLE)].find((e) => onPage(e) && !e.disabled && !TAKES_AWAY.test(e.textContent));
+    const back = $(home?.closest('[data-back]')?.dataset.back);
+    to = (back && onPage(back) && back) || first(row) || first(home) || first(item) || document.querySelector('[data-tab][aria-selected=true]');
+  }
+  to?.focus({ preventScroll: true });
+}
+
 function render() {
   renderUpdate();
   const { state, devices, hue } = data;
   for (const id of ['dpi', 'dpinote']) items[id].firstElementChild.hidden = !mouseHere();
+  const lit = allLights().length > 0;   // without a light there is nothing for these to steer
+  for (const id of ['scenes', 'colour', 'schedule', 'more']) items[id].firstElementChild.hidden = !lit;
+  $('power').parentElement.hidden = !lit;
   $('huePanel').hidden = !hue.paired;
-  $('mapPanel').hidden = !allLights().length;
+  $('mapPanel').hidden = !lit;
   $('deskPanel').hidden = !devices.length && hue.paired;
   $('welcome').hidden = !nothingYet();
   renderFan();
@@ -352,20 +473,47 @@ function render() {
   buildPicture();
   document.querySelectorAll('[data-in]').forEach((s) => { s.hidden = s.dataset.in !== tab; });
   document.querySelectorAll('[data-tab]').forEach((b) => b.setAttribute('aria-selected', b.dataset.tab === tab));
+  mark();
   renderGames();
   renderPlayers();
   renderSetup();
+  if (data.unsaved) banner('Your last changes are not saved yet: another program holds config.json, or the disk is full. KB.Setup keeps trying.');
   // Rebuild the lists only when their contents change, so focus and open pickers survive.
-  const now = JSON.stringify([devices.map((d) => d.id), hue.paired, hue.error, hue.lights, usedLamps().length,
-    usedLamps().map((l) => l.id), choosing, state.groups, state.scenes, state.schedule, group()?.single && target]);
+  const now = JSON.stringify([devices.map((d) => [d.id, d.name]), hue.paired, hue.error, hue.lights, usedLamps().length,
+    usedLamps().map((l) => l.id), choosing, state.groups, state.scenes, state.schedule, data.sun, group()?.single && target]);
   if (now !== shape) {
-    const focused = document.activeElement?.id;
     shape = now;
     buildLists();
     buildScenes();
     buildTimers();
-    if (focused) $(focused)?.focus();
   }
+  renderOwnControls(state);
+  renderDeviceStatus(devices);
+  $('power').checked = state.power;
+  renderNow();
+
+  renderTarget(state);
+
+  renderColour(state, accent);
+
+  $('timerForm').hidden = !timer;
+  if (timer && document.activeElement?.id !== 'townName') showWhen();
+  $('timerNew').hidden = !!timer;
+  $('away').value = state.away;
+  $('keys').checked = state.keys;
+  $('helperError').textContent = data.helperError || '';
+  $('helperError').hidden = !data.helperError;
+
+  $('hueError').textContent = hue.error || '';
+  $('hueError').hidden = !hue.error;
+  renderMap();
+  renderLook();
+  renderArranging();
+  holdPlace();
+}
+
+// The colour, level and on-switches of single lights, wherever they are shown.
+function renderOwnControls(state) {
   document.querySelectorAll('[data-follows]').forEach((i) => {
     if (i !== document.activeElement) i.value = ownOf(i.dataset.follows).color || state.color;
   });
@@ -377,16 +525,21 @@ function render() {
   });
   document.querySelectorAll('[data-own]').forEach((b) => { b.hidden = !hasOwn(ownOf(b.dataset.own)); });
   document.querySelectorAll('[data-on]').forEach((s) => { s.checked = ownOf(s.dataset.on).on !== false; });
+}
+
+// The state line under each device, with its battery.
+function renderDeviceStatus(devices) {
   for (const d of devices) {
     const s = document.querySelector(`[data-status="${d.id}"]`);
     const b = d.battery;
-    s.textContent = { connected: 'Connected', connecting: 'Connecting…' }[d.status] || d.detail;
+    s.textContent = { connected: d.detail || 'Connected', connecting: 'Connecting…' }[d.status] || d.detail;
     if (b) s.textContent += b.charging ? `, charging (${b.percent}%)` : `, battery ${b.percent}%`;
     s.className = d.status === 'unavailable' || (b && !b.charging && b.percent <= 15) ? 'bad' : '';
   }
-  $('power').checked = state.power;
-  renderNow();
+}
 
+// The panel heading: the whole room or the chosen group, and the note under it.
+function renderTarget(state) {
   if (target !== 'room' && !group()) target = 'room'; // its group was deleted
   const g = group();
   const refs = g ? members() : [];
@@ -404,20 +557,39 @@ function render() {
   if (g && !refs.length) note = 'None of this group’s lights are in the app any more. Edit the group to pick others.';
   else if (data.away) note = 'The lights are off because the PC is unused.';
   else if (data.fading) note = `The lights are slowly fading ${data.fading === 'up' ? 'in' : 'out'}. Any change here stops the fade.`;
+  else if (data.counting && state.power) note = 'The lights get dimmer until the timer in KB.Home ends, and then blink once.';
   else if (g && !state.power) note = 'All lights are turned off. Changes show once you turn them on.';
   $('targetNote').textContent = note;
   $('targetNote').hidden = !note;
+}
 
+// Which screen Screen and Movie follow, where there is more than one.
+let screensShown = '';
+function showScreens(needed) {
+  const { all, now, gone } = data.screens;
+  $('screenField').hidden = !needed || all.length < 2;
+  $('screenGone').hidden = !gone;
+  if (screensShown !== JSON.stringify(all)) {
+    screensShown = JSON.stringify(all);
+    $('screenPick').replaceChildren(...options(all.map((s) => [s.id, s.name])));
+  }
+  if (document.activeElement !== $('screenPick')) $('screenPick').value = now;
+}
+
+// The colour picker, sliders and effect of what is chosen, and the accent colour that follows it.
+function renderColour(state, accent) {
   const look = targetLook();
   $('color').value = look.color;
   const { hue: h, saturation } = Color.hexToHs(look.color);
   $('pin').style.left = `${h * 100}%`;
   $('pin').style.top = `${(1 - saturation) * 100}%`;
-  const lit = Color.hexToRgb(Color.USES_PALETTE.includes(look.effect) ? look.palette[0] : look.color);
+  const lit = litColour(look);
   document.documentElement.style.setProperty('--lit', lit.join(' '));
   const own = accent && readable(Color.hexToRgb(accent));
   document.documentElement.style.setProperty('--accent', `rgb(${(own || readable(lit)).join()})`);
   document.documentElement.style.setProperty('--from', `rgb(${(own || lit).join(' ')} / .45)`);
+  $('brightness').style.setProperty('--accent', `rgb(${readable(lit).join()})`); // how bright the light is, in the light's own colour
+  $('brightness').style.setProperty('--from', `rgb(${lit.join(' ')} / .45)`);
   for (const key of ['brightness', 'speed', 'intensity']) {
     $(key).value = look[key];
     $(key).style.setProperty('--at', `${look[key]}%`);
@@ -431,33 +603,23 @@ function render() {
   renderPalette(look.palette);
   $('effectNote').textContent = EFFECT_NOTES[look.effect] || '';
   $('effectNote').hidden = !EFFECT_NOTES[look.effect];
+  showScreens(['screen', 'movie'].includes(look.effect));
   document.querySelectorAll('[data-scene]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.scene === state.scene));
-
-  $('timerForm').hidden = !timer;
-  $('timerNew').hidden = !!timer;
-  $('away').value = state.away;
-  $('keys').checked = state.keys;
-  $('helperError').textContent = data.helperError || '';
-  $('helperError').hidden = !data.helperError;
   document.querySelectorAll('.swatch').forEach((b) => b.setAttribute('aria-pressed', b.dataset.color === look.color));
   document.querySelectorAll('[name=effect]').forEach((r) => { r.checked = r.value === look.effect; });
-
-  $('hueError').textContent = hue.error || '';
-  $('hueError').hidden = !hue.error;
-  renderMap();
-  renderLook();
-  renderArranging();
 }
 
+const litColour = (look) => Color.hexToRgb(Color.USES_PALETTE.includes(look.effect) ? look.palette[0] : look.color);
+
 // The room's colour, made light enough to see on a dark page (at least 6:1), or dark enough on a light one.
-function readable(rgb) {
+function readable(rgb, onLight = lightPage()) {
   const light = (c) => c.reduce((sum, v, i) => sum + [0.2126, 0.7152, 0.0722][i] * ((v / 255) ** 2.2), 0);
   let c = rgb;
-  if (lightPage()) {
+  if (onLight) {
     for (let k = 0.1; light(c) > 0.155 && k <= 1; k += 0.05) c = Color.mix(rgb, [0, 0, 0], k);
     return c;
   }
-  for (let k = 0.1; light(c) < 0.28 && k <= 1; k += 0.05) c = Color.mix(rgb, [255, 255, 255], k);
+  for (let k = 0.1; light(c) < 0.31 && k <= 1; k += 0.05) c = Color.mix(rgb, [255, 255, 255], k);
   return c;
 }
 
@@ -467,8 +629,8 @@ function renderNow() {
   const lights = allLights();
   const on = lights.filter((l) => ownOf(l.ref).on !== false).length;
   const dark = !state.power || data.away || !on;
-  $('nowName').textContent = dark ? 'Lights off' : allScenes().find((s) => s.id === state.scene)?.name || `${EFFECT_NAMES[state.effect]}`;
-  $('nowNote').textContent = !lights.length ? 'Add your lights on the Setup page.' : dark ? 'Your lights are resting.' : `${on} of ${lights.length} lights on, at ${state.brightness}%`;
+  $('nowName').textContent = !lights.length ? 'No lights yet' : dark ? 'Lights off' : allScenes().find((s) => s.id === state.scene)?.name || `${EFFECT_NAMES[state.effect]}`;
+  $('nowNote').textContent = !lights.length ? (data.hue.paired ? 'Tick the lamps you want here.' : 'Add them on the Setup page.') : dark ? `0 of ${lights.length} lights on` : `${on} of ${lights.length} lights on, at ${state.brightness}%`;
 }
 
 /* ---- Fan ---- */
@@ -483,7 +645,7 @@ const percent = (manual) => `${Math.round((manual / 255) * 100)}%`;
 function renderFan() {
   const { ip, error, status: s } = data.fan;
   $('fanPanel').hidden = !ip;
-  $('fanNote').textContent = s ? '' : error || 'Asking the fan…';
+  $('fanNote').textContent = s ? '' : error || 'Reading the fan…';
   $('fanNote').hidden = !!s;
   $('fanOn').hidden = !s;
   $('fanControls').hidden = !s?.on;
@@ -533,6 +695,7 @@ async function changeFan(wish) {
 let airNow = {};         // what each one last said: { status } or { error }
 const cards = {};        // their panels on the page, by id
 let airHeld = 0;         // until when answers are ignored, after a change here
+const watts = (v) => `${v < 10 ? +v.toFixed(1) : Math.round(v)} W`;
 const degrees = (v) => `${Number.isInteger(v) ? v : v.toFixed(1)}°`;
 
 async function sendAir(id, wish) {
@@ -605,11 +768,11 @@ function unitCard(unit) {
       rows.push(el('div', { className: 'row' }, el('label', { className: 'name', htmlFor: swing.id }, 'Swing'), swing));
       parts.push((x) => { swing.checked = x.swing; });
     }
-    for (const [key, label, words] of [...(s.target === undefined ? [['now', 'In the room', degrees]] : []), ['outside', 'Outside', degrees], ['humidity', 'Humidity', (v) => `${Math.round(v)}%`]]) {
+    for (const [key, label, words] of [...(s.target === undefined ? [['now', 'In the room', degrees]] : []), ['outside', 'Outside', degrees], ['humidity', 'Humidity', (v) => `${Math.round(v)}%`], ['watts', 'Uses now', (v, x) => watts(x.on ? v : 0)]]) {
       if (typeof s[key] !== 'number') continue;
       const value = el('span');
       rows.push(el('div', { className: 'row' }, el('span', { className: 'name' }, label), value));
-      parts.push((x) => { value.textContent = words(x[key]); });
+      parts.push((x) => { value.textContent = words(x[key], x); });
     }
     if (rows.length) body.append(el('div', { className: 'list facts' }, ...rows));
   };
@@ -621,7 +784,7 @@ function unitCard(unit) {
     on.setAttribute('aria-label', unit.name);
     on.hidden = body.hidden = !s;
     note.hidden = !!s;
-    note.textContent = now?.error ? sentence(now.error) : `Asking ${unit.name}…`;
+    note.textContent = now?.error ? sentence(now.error) : `Reading ${unit.name}…`;
     if (!s) return;
     const fresh = JSON.stringify([Object.keys(s).sort(), s.modes, s.fans]);
     if (fresh !== shape) { shape = fresh; build(s); }
@@ -681,15 +844,15 @@ let setupShape = '';
 let homeShape = '';
 
 const has = ({ brand, ip }) => (brand === 'hue' ? data.hue.ip === ip && data.hue.paired : brand === 'blauberg' ? data.fan.ip === ip : brand === 'ha' ? data.home.connected
-  : [...data.added, ...units().map((u) => u.id)].includes(`${brand}-${ip.replaceAll('.', '-')}`));
+  : data.addresses.includes(`${brand} ${ip}`));
 
-async function addDevice(brand, ip) {
+async function addDevice(brand, ip, errorAt = 'addError') {
   if (brand === 'ha') { $('homeConnect').open = true; $('homeUrl').value = `http://${ip}:8123`; $('homeToken').focus(); return false; }
   adding = `${brand}/${ip}`;
-  say('addError', '');
+  say(errorAt, '');
   render();
   let done = false;
-  try { data = await api('/api/add', { brand, ip }); done = true; } catch (e) { say('addError', e); }
+  try { data = await api('/api/add', { brand, ip }); done = true; } catch (e) { say(errorAt, e); }
   adding = '';
   render();
   return done;
@@ -700,7 +863,7 @@ async function removeDevice(id) {
   render();
 }
 async function renameDevice(id, name) {
-  renaming = null;
+  if (renaming === id) renaming = null; // else another one is being renamed already
   say('mineError', '');
   if (name) try { data = await api('/api/rename', { id, name }); } catch (e) { say('mineError', e); }
   render();
@@ -710,46 +873,60 @@ async function renameDevice(id, name) {
 function myDevices() {
   const list = data.devices.map((d) => {
     const mine = data.added.includes(d.id);
-    return { id: d.id, name: d.name, icon: deviceIcon(d), about: { connected: 'Connected', connecting: 'Connecting…' }[d.status] || d.detail, bad: d.status === 'unavailable',
-      rename: mine || d.id.startsWith('rgb-'), remove: mine ? 'Remove' : d.status === 'unavailable' ? 'Forget' : '' };
+    return { id: d.id, name: d.name, icon: deviceIcon(d), about: { connected: d.detail || 'Connected', connecting: 'Connecting…' }[d.status] || (mine ? `${d.detail} If the router gave it a new address, KB.Setup finds it again within some minutes. If not, add it again: it keeps its name, colours and scenes.` : d.detail), bad: d.status === 'unavailable',
+      rename: true, remove: mine ? 'Remove' : d.status === 'unavailable' ? 'Forget' : '' };
   });
-  if (data.hue.paired) list.push({ id: 'hue', name: 'Philips Hue', icon: icon('bulb'), about: data.hue.error || `${usedLamps().length} of ${data.hue.lights.length} lamps used`, bad: !!data.hue.error, remove: 'Remove' });
+  if (data.hue.paired) list.push({ id: 'hue', name: 'Philips Hue', icon: icon('bulb'), about: hueAbout(), bad: !!data.hue.error, quicken: !data.hue.quick && !data.hue.error, remove: 'Remove' });
   if (data.fan.ip) list.push({ id: 'blauberg', name: 'Ventilation fan', icon: icon('fan'), about: data.fan.error || `At ${data.fan.ip}`, bad: !!data.fan.error, remove: 'Remove' });
   for (const u of units()) list.push({ id: u.id, name: u.name, icon: icon({ ac: 'air', plug: 'plug', humidifier: 'drop' }[u.kind] || 'fan'), about: u.brand === 'ha' ? 'Through Home Assistant' : BRANDS[u.brand][0], rename: true, remove: 'Remove' });
   if (data.home.connected) list.push({ id: 'home', name: 'Home Assistant', icon: icon('home'), about: data.home.url, remove: 'Disconnect' });
   return list;
+}
+function hueAbout() {
+  const { error, lights, quick, quickError } = data.hue;
+  if (error) return error;
+  const used = `${usedLamps().length} of ${lights.length} lamps used. Their names come from the Hue app.`;
+  return quick && quickError ? `${used} Slower than they can be: ${quickError}.` : used;
 }
 function deviceRow(d) {
   const row = el('div', { className: 'row' }, el('span', { className: 'kind' }, d.icon));
   if (renaming === d.id) {
     const input = el('input', { className: 'text rename', id: 'renameField', maxLength: 40, value: d.name, aria: { label: `New name for ${d.name}` } });
     let done = false;
-    const finish = (keep) => { if (!done) { done = true; renameDevice(d.id, keep ? input.value.trim() : ''); } };
+    const finish = (keep) => { const next = input.value.trim(); if (!done) { done = true; renameDevice(d.id, keep && next !== d.name ? next : ''); } }; // left as it was: not a name somebody chose
     input.onkeydown = (e) => { if (e.key === 'Enter') finish(true); if (e.key === 'Escape') finish(false); };
-    input.onblur = () => finish(true);
+    input.onblur = () => setTimeout(finish, 200, true); // after the press that left it: the list is made anew, and a button would be gone
     row.append(input);
     return row;
   }
   row.append(el('div', { className: 'name' }, d.name, el('small', { className: d.bad ? 'bad' : '' }, d.about)));
-  if (d.rename) row.append(el('button', { type: 'button', className: 'small', textContent: 'Rename', aria: { label: `Rename ${d.name}` }, onclick: () => { renaming = d.id; render(); $('renameField').select(); } }));
+  const deeds = el('div', { className: 'deeds' });
+  if (d.rename || d.remove) row.append(deeds);
+  if (d.rename) deeds.append(el('button', { type: 'button', className: 'small', textContent: 'Rename', aria: { label: `Rename ${d.name}` }, onclick: () => { renaming = d.id; render(); $('renameField').select(); } }));
+  if (d.rename && !d.remove) deeds.append(el('span', { className: 'gap' })); // Rename never stands where Remove is in the other rows
   if (d.remove) {
     // The second press does it, so nothing has to be paired again because of a slip.
-    const b = el('button', { type: 'button', className: 'small', textContent: d.remove, aria: { label: `${d.remove} ${d.name}` }, onclick: () => {
+    const b = el('button', { type: 'button', className: 'small', textContent: d.remove, aria: { label: `${d.remove} ${d.name}` }, onclick: (e) => {
+      if (e.detail > 1) return; // a double click is a slip too
       if (b.dataset.sure) { removeDevice(d.id); return; }
-      b.dataset.sure = 1; b.textContent = 'Sure?'; b.setAttribute('aria-label', `Press again to ${d.remove.toLowerCase()} ${d.name}`);
+      b.dataset.sure = 1; b.textContent = 'Press again'; b.setAttribute('aria-label', `Press again to ${d.remove.toLowerCase()} ${d.name}`);
       setTimeout(() => { delete b.dataset.sure; b.textContent = d.remove; b.setAttribute('aria-label', `${d.remove} ${d.name}`); }, 3000);
     } });
-    row.append(b);
+    deeds.append(b);
   }
+  if (d.quicken) row.append(el('div', { className: 'more' }, el('small', {}, 'These lamps can follow the screen and music much faster. Press the round button on the bridge, then choose Make faster within 30 seconds.'),
+    el('button', { type: 'button', className: 'small', textContent: adding ? 'Pairing…' : 'Make faster', disabled: !!adding, aria: { label: 'Make the Hue lamps faster' }, onclick: () => addDevice('hue', data.hue.ip, 'mineError') })));
   return row;
 }
 
 function renderSetup() {
   const mine = myDevices();
   const now = JSON.stringify([mine.map(({ icon: _, ...d }) => d), found, searching, adding, renaming, data.picture, foundParts(), data.added, data.home.connected]);
-  if (now !== setupShape && shows('mine', 'add', 'parts')) {
+  // The list waits while a name is typed: without the field, half a name would be saved.
+  if (now !== setupShape && !(renaming && document.activeElement?.id === 'renameField') && shows('mine', 'add', 'parts')) {
     setupShape = now;
-    $('mine').replaceChildren(...(mine.length ? mine.map(deviceRow) : [el('p', { className: 'note' }, 'Nothing yet.')]));
+    $('mine').replaceChildren(...(mine.length ? mine.map(deviceRow) : [el('div', { className: 'empty' }, el('p', { className: 'note' }, 'Nothing found yet. Search to find lamps and air conditioners.'),
+      el('button', { type: 'button', className: 'small', textContent: 'Search now', onclick: () => $('search').click() }))]));
     $('search').disabled = searching;
     $('searchText').textContent = searching ? 'Searching…' : found ? 'Search again' : 'Search my network';
     const fresh = (found || []).filter((f) => !has(f));
@@ -794,6 +971,7 @@ function renderSetup() {
   if (p.installed) $('rgbUse').checked = p.use;
   $('rgbParts').hidden = !connected || !data.openrgb.several;
   $('rgbApart').checked = !data.openrgb.together;
+  showConnectors(data.openrgb.connectors);
   $('rgbNow').textContent = (connected ? `OpenRGB is connected, with ${others} ${others === 1 ? 'light' : 'lights'} KB.Setup can’t reach by itself.`
     : p.running ? 'OpenRGB is starting…' : p.installed ? 'OpenRGB is here but not running. It stops by itself when it finds nothing KB.Setup needs it for.'
       : p.possible ? 'Not in use.' : 'To use it, install it from openrgb.org, open its SDK Server tab and choose Start Server.')
@@ -807,6 +985,23 @@ function renderSetup() {
     : 'If you have Home Assistant, its lamps, air conditioners, fans and plugs of nearly any brand work here too.';
   buildHome();
   if (shows('home') && data.home.connected && !things) loadHome();
+}
+
+// How many lights are on each connector. Not drawn anew while someone types in it.
+let connectors = '';
+function showConnectors(list) {
+  $('rgbSizes').hidden = !list.length;
+  const now = JSON.stringify(list);
+  if (now === connectors || $('rgbConnectors').contains(document.activeElement)) return;
+  connectors = now;
+  $('rgbConnectors').replaceChildren(...list.map((c) => {
+    const count = el('input', { type: 'number', className: 'text', id: `rgb-${c.id}`, min: c.least, max: c.most, required: true, value: c.count, onchange: async () => {
+      if (!count.reportValidity()) return;
+      try { data = await api('/api/openrgb', { do: 'size', id: c.id, count: +count.value }); } catch (e) { count.value = c.count; data.openrgb.program.error = e.message; }
+      render();
+    } });
+    return el('div', { className: 'row' }, el('label', { className: 'name', htmlFor: count.id }, c.name, el('small', {}, `Room for ${c.most} lights`)), count);
+  }));
 }
 
 async function loadHome() {
@@ -940,20 +1135,20 @@ async function pollSound() {
 
 /* ---- Mouse ---- */
 
-// The slider runs to SLIDER_TOP and gives low values more room. Higher ones can be typed.
-const SLIDER_TOP = 6400;
+// The slider runs to 6400, or to what the mouse can, and gives low values more room. Higher ones can be typed.
+const sliderTop = () => Math.min(6400, mouse.max || 6400);
 let mouse = null;       // { dpi, min, max, step } as the mouse reported it
 let mouseHeld = false;  // the slider is being dragged, or a change is on its way
 
-const sliderAt = (dpi) => Math.round(1000 * Math.log(Math.min(dpi, SLIDER_TOP) / mouse.min) / Math.log(SLIDER_TOP / mouse.min));
-const dpiAt = (at) => Math.round((mouse.min * (SLIDER_TOP / mouse.min) ** (at / 1000)) / mouse.step) * mouse.step;
+const sliderAt = (dpi) => (dpi == null ? 0 : Math.round(1000 * Math.log(Math.min(dpi, sliderTop()) / mouse.min) / Math.log(sliderTop() / mouse.min)));
+const dpiAt = (at) => Math.round((mouse.min * (sliderTop() / mouse.min) ** (at / 1000)) / mouse.step) * mouse.step;
 
 function showDpi(dpi) {
   const at = sliderAt(dpi);
   $('dpi').value = at;
   $('dpi').style.setProperty('--at', `${at / 10}%`);
   $('dpi').setAttribute('aria-valuetext', `${dpi} DPI`);
-  $('dpiOut').textContent = dpi;
+  $('dpiOut').textContent = dpi ?? 'Choose';
   [...$('dpiChoices').children].forEach((b) => b.setAttribute('aria-pressed', +b.dataset.dpi === dpi));
 }
 
@@ -965,17 +1160,17 @@ function showMouse(now) {
   $('mouseNote').textContent = 'The mouse does not answer. Move it, or check that it is switched on.';
   if (!mouse) return;
   Object.assign($('dpiExact'), { min: mouse.min, max: mouse.max, step: mouse.step });
+  for (const b of $('dpiChoices').children) b.hidden = +b.dataset.dpi > mouse.max;
   if (document.activeElement !== $('dpiExact')) $('dpiExact').value = mouse.dpi;
   showDpi(mouse.dpi);
 }
 
 async function setDpi(dpi) {
   mouseHeld = true;
-  $('mouseError').hidden = true;
+  say('mouseError', '');
   showDpi(dpi);
   try { showMouse(await api('/api/mouse', { dpi })); } catch (e) {
-    $('mouseError').textContent = `${e.message}.`;
-    $('mouseError').hidden = false;
+    say('mouseError', e);
     if (mouse) showDpi(mouse.dpi);
   }
   mouseHeld = false;
@@ -1042,7 +1237,7 @@ function buildMode(mode) {
     el('div', { className: 'head' }, el('h2', {}, MODE_NAMES[mode]), el('button', { type: 'button', className: 'small', textContent: 'Turn on now', data: { start: mode },
       aria: { label: `Turn on ${MODE_NAMES[mode]} mode now` }, onclick: () => switchMode('/api/games/start', { mode }) })),
     el('p', { className: 'note' }, MODE_NOTES[mode]),
-    el('div', { className: 'list' }, row('light', 'Lights', lights), row('media', 'Music and browsers', VOLUMES, 'Spotify, Apple Music, YouTube and others'), row('voice', 'Calls', VOLUMES, 'Discord, Teams, TeamSpeak and others')),
+    el('div', { className: 'list' }, ...(allLights().length ? [row('light', 'Lights', lights)] : []), row('media', 'Music and browsers', VOLUMES, 'Spotify, Apple Music, YouTube and others'), row('voice', 'Calls', VOLUMES, 'Discord, Teams, TeamSpeak and others')),
     el('h3', {}, 'Close these programs when a game starts'),
     closing,
     el('p', { className: 'note' }, programs.length ? 'A program that is playing sound stays open. If a video is playing in a browser, only its window stays. Nothing is opened again afterwards.' : 'Open the programs you want closed, then come back here to pick them.'),
@@ -1054,12 +1249,12 @@ function buildLibrary() {
   const find = $('gameFind').value.trim().toLowerCase();
   const found = library.library.filter((g) => g.name.toLowerCase().includes(find));
   $('library').replaceChildren(...(found.length ? found.map((g) => {
-    const select = el('select', { className: 'text', aria: { label: `Mode for ${g.name}` }, onchange: () => {
-      g.type = select.value;
-      sendGames('/api/games', { game: { key: g.key, type: g.type } });
-    } }, ...options([['multiplayer', 'Multiplayer'], ['story', 'Story'], ['none', 'No mode']]));
-    select.value = g.type;
-    return el('div', { className: 'row' }, el('span', { className: 'name' }, g.name), select);
+    const ways = [['multiplayer', 'Multiplayer'], ['story', 'Story'], ['none', 'None']].map(([type, textContent]) => el('button', { type: 'button', textContent, aria: { pressed: g.type === type, label: `${textContent} for ${g.name}` }, onclick: () => {
+      g.type = type;
+      ways.forEach((b, n) => b.setAttribute('aria-pressed', ['multiplayer', 'story', 'none'][n] === type));
+      sendGames('/api/games', { game: { key: g.key, type } });
+    } }));
+    return el('div', { className: 'row' }, el('span', { className: 'name' }, g.name), el('div', { className: 'choose', role: 'group', aria: { label: `Mode for ${g.name}` } }, ...ways));
   }) : [el('p', { className: 'note' }, library.library.length ? 'No game with that name.' : 'No games found yet. A game is added here the first time you play it.')]));
 }
 
@@ -1082,12 +1277,10 @@ function renderGames() {
   $('gameStop').hidden = !active;
   $('gameStop').disabled = working;
   $('gameAuto').checked = auto;
-  const now = JSON.stringify([modes, data.state.scenes.map((s) => [s.id, s.name]), library?.apps]);
+  const now = JSON.stringify([modes, data.state.scenes.map((s) => [s.id, s.name]), library?.apps, allLights().length > 0]);
   if (now !== gamesShape) {
-    const focused = document.activeElement?.id;
     gamesShape = now;
     Object.keys(MODE_NAMES).forEach(buildMode);
-    if (focused) $(focused)?.focus();
   }
   document.querySelectorAll('[data-start]').forEach((b) => { b.disabled = working; b.hidden = active?.mode === b.dataset.start; });
 }
@@ -1137,14 +1330,35 @@ function paintList(at, lit, calm) {
   }
 }
 
-// Runs the same colour code as the hardware loop, about 30 times a second.
-let lastPaint = 0;
+// What is scrolled out of sight is not drawn. The margin has it ready just before it comes into view.
+const inSight = new Set();
+const sight = new IntersectionObserver((cards) => cards.forEach(({ target, isIntersecting }) => inSight[isIntersecting ? 'add' : 'delete'](target.dataset.card)), { rootMargin: '120px' });
+for (const id of ['picture', 'colour', 'map']) sight.observe(document.querySelector(`[data-card=${id}]`));
+const drawn = (...ids) => ids.some((id) => shows(id) && inSight.has(id));
+
+// Each change draws the soft glows of the desk and the map again, which is most of what this page costs. A slow effect moves a
+// colour by 1 of 255 from one picture to the next, which nobody sees, so it waits until some colour has moved by STEP. Fast
+// effects always have. `parts` are what would be drawn on: new ones are drawn at once.
+const STEP = 3;
+let last = { parts: [], colors: [], at: 0 };
+function hasMoved(lights, parts) {
+  const colors = lights.map((c) => (c ? c.flat() : []));
+  const same = performance.now() - last.at < 500 && parts.every((p, i) => p === last.parts[i]) && colors.length === last.colors.length
+    && colors.every((c, i) => c.length === last.colors[i].length && c.every((v, k) => Math.abs(v - last.colors[i][k]) < STEP));
+  if (!same) last = { parts, colors, at: performance.now() };
+  return !same;
+}
+
+// Runs the same colour code as the hardware loop, about 30 times a second, and less when only the background moves.
 let lastGlow = 0;
 let lastSeen = 0;
+let nextPaint = 0;
 function paint(now) {
-  requestAnimationFrame(paint);
-  if (!data || (!shows('picture', 'colour', 'map') && now - lastGlow < 200) || now - lastPaint < 32) return;
-  lastPaint = now;
+  clearTimeout(nextPaint);
+  // Asking for every frame keeps the graphics card awake. While a game runs and this window is not in use, once a second is enough.
+  const resting = data?.games?.active && !document.hasFocus();
+  nextPaint = setTimeout(requestAnimationFrame, resting ? 1000 : drawn('picture', 'colour', 'map') ? 28 : 100, paint);
+  if (!data) return;
   const { state, devices } = data;
   const t = Date.now() / 1000;
   const calm = { ...live, level: live.calm };   // Hue lamps are too slow for single beats
@@ -1161,8 +1375,11 @@ function paint(now) {
     if (d.kind === 'lamp') onWall.push(colors && colors[0]); else shown[partOf(d)] ??= colors;
   }
   const used = usedLamps();
-  if (shows('picture')) Scene.draw(shown, [...used.map((l) => (lit(state.hue[l.id]) ? at(state.hue[l.id], spotsOf(`hue/${l.id}`)[0], calm) : null)), ...onWall]);
-  if (shows('map')) paintMap(at, lit);
+  const lamps = [...used.map((l) => (lit(state.hue[l.id]) ? at(state.hue[l.id], spotsOf(`hue/${l.id}`)[0], calm) : null)), ...onWall];
+  if (hasMoved([...Object.values(shown), ...lamps], [Scene.svg.firstChild, $('mapFloor').firstChild, drawn('picture'), drawn('map')])) {
+    if (drawn('picture')) Scene.draw(shown, lamps);
+    if (drawn('map')) paintMap(at, lit);
+  }
 
   if (shows('desk', 'hue') && now - lastSeen > 90) { lastSeen = now; paintList(at, lit, calm); }
 
@@ -1175,7 +1392,7 @@ function paint(now) {
       glow.style.opacity = on ? '' : 0;
     });
   }
-  if (!shows('colour')) return;
+  if (!drawn('colour')) return;
   const look = targetLook();
   for (const strip of document.querySelectorAll('.strip')) {
     [...strip.children].forEach((cell, i) => {
@@ -1184,6 +1401,8 @@ function paint(now) {
     });
   }
 }
+
+addEventListener('focus', () => { clearTimeout(nextPaint); requestAnimationFrame(paint); });   // in use again: at once
 
 // Reads screen colours and sound level only while a light is using them.
 async function pollLive() {
@@ -1208,7 +1427,7 @@ function renderUpdate() {
   if (!$('versionNow').textContent.startsWith(u.version)) $('versionNow').textContent = u.version;
   $('update').hidden = !(u.new || u.error || updating);
   $('updateNow').hidden = !u.new || u.busy || !!updating;
-  $('updateText').textContent = updating || u.busy ? 'Updating. KB.Setup restarts by itself in a moment, and your settings stay.'
+  $('updateText').textContent = updating || u.busy ? 'Updating. KB.Setup restarts when it is done. Your settings are kept.'
     : [u.error, u.new && `Version ${u.new} is ready.`, u.new && u.notes].filter(Boolean).join('\n');
 }
 $('updateNow').onclick = async () => {
@@ -1284,7 +1503,9 @@ $('targetEdit').onclick = () => editGroup(group());
 $('lampEdit').onclick = () => { choosing = !choosing; render(); };
 $('power').onchange = () => change({ power: $('power').checked });
 
-$('sceneCancel').onclick = () => { $('sceneForm').hidden = true; };
+$('sceneCancel').onclick = () => { $('sceneForm').hidden = true; holdPlace(); };
+$('sceneAdd').onclick = () => { $('sceneFile').value = ''; $('sceneFile').click(); };
+$('sceneFile').onchange = () => { const [file] = $('sceneFile').files; if (file) addScene(file); };
 $('sceneForm').onsubmit = (e) => {
   e.preventDefault();
   const name = $('sceneName').value.trim();
@@ -1300,12 +1521,16 @@ for (const m of [0, 5, 10, 20, 30, 60]) $('timerFade').append(el('option', { val
 for (const m of [0, 5, 10, 20, 30, 60]) $('away').append(el('option', { value: m, textContent: m ? `After ${m} min` : 'Never' }));
 $('away').onchange = (e) => change({ away: +e.target.value });
 $('keys').onchange = (e) => change({ keys: e.target.checked });
+for (const [value, textContent] of SHIFTS) $('timerShift').append(el('option', { value, textContent }));
+$('timerWhen').onchange = showWhen;
+$('townFind').onclick = findTown;
+$('townName').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); findTown(); } };
 $('timerNew').onclick = () => editTimer(null);
 $('timerCancel').onclick = () => { timer = null; render(); };
 $('timerDelete').onclick = () => {
   const { id } = timer;
   timer = null;
-  change({ schedule: data.state.schedule.filter((s) => s.id !== id) });
+  deleteFrom('schedule', id, 'That time');
 };
 $('timerForm').onsubmit = (e) => {
   e.preventDefault();
@@ -1313,7 +1538,9 @@ $('timerForm').onsubmit = (e) => {
   $('timerError').textContent = 'Pick at least one day.';
   $('timerError').hidden = days.length > 0;
   if (!days.length) return;
-  const saved = { id: timer.id, enabled: timer.enabled, time: $('timerTime').value, days, action: $('timerAction').value, fade: +$('timerFade').value };
+  const sun = $('timerWhen').value;
+  if (sun && !data.sun.place) { say('timerError', 'Find your town first.'); $('townName').focus(); return; }
+  const saved = { id: timer.id, enabled: timer.enabled, time: $('timerTime').value || '07:00', days, action: $('timerAction').value, fade: +$('timerFade').value, ...(sun && { sun, shift: +$('timerShift').value }) };
   timer = null;
   change({ schedule: [...data.state.schedule.filter((s) => s.id !== saved.id), saved] });
 };
@@ -1322,7 +1549,7 @@ $('groupCancel').onclick = () => { editing = null; render(); };
 $('groupDelete').onclick = () => {
   const { id } = editing;
   editing = null;
-  change({ groups: data.state.groups.filter((g) => g.id !== id) });
+  deleteFrom('groups', id, data.state.groups.find((g) => g.id === id)?.name);
 };
 $('groupForm').onsubmit = (e) => {
   e.preventDefault();
@@ -1343,10 +1570,65 @@ $('groupForm').onsubmit = (e) => {
 };
 
 document.querySelectorAll('[data-tab]').forEach((b) => {
-  b.onclick = () => { tab = b.dataset.tab; history.replaceState(null, '', tab === 'lights' ? '#' : `#${tab}`); if (data) { storeAsk = ''; render(); seeLibrary(); seeStorage(); } scrollTo(0, 0); };
+  b.onclick = () => { const before = tab; tab = b.dataset.tab; history.replaceState(null, '', tab === 'lights' ? '#' : `#${tab}`); if (data) { storeAsk = ''; render(); arrive(tab, before); seeLibrary(); seeStorage(); } scrollTo(0, 0); };
 });
 document.querySelectorAll('[data-goto]').forEach((b) => { b.onclick = () => document.querySelector(`[data-tab=${b.dataset.goto}]`).click(); });
 // The arrow keys walk through the pages, as in any list of tabs.
+// Keys 1 to 9 open the pages in the menu, in their order. Ctrl+F finds a card or a setting by its name.
+const typing = (node) => node?.closest?.('input, textarea, select, [contenteditable]');
+addEventListener('keydown', (e) => {
+  if (e.defaultPrevented || typing(e.target) || arranging) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') { e.preventDefault(); openFinder(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey || !/^[1-9]$/.test(e.key)) return;
+  const all = [...document.querySelectorAll('[data-tab]')].filter((b) => !b.hidden);
+  const b = all[+e.key - 1];
+  if (!b) return;
+  e.preventDefault();
+  b.click();
+  b.focus();
+});
+
+// The settings in a card that show, by the words beside them. Your games have a search of their own.
+const wordsOf = (node) => [...node.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join(' ').replace(/\s+/g, ' ').trim();
+const settingsIn = (item) => [...item.querySelectorAll('.name, h3, summary, label')].filter((node) => {
+  for (let n = node; n !== item; n = n.parentElement) if (n.hidden || n.id === 'library') return false;
+  return wordsOf(node);
+});
+
+function openFinder() {
+  const box = $('finder');
+  const list = $('finderList');
+  const field = $('finderField');
+  const show = () => {
+    const words = field.value.trim().toLowerCase();
+    const here = Object.entries(items).filter(([, item]) => !item.classList.contains('off') && !item.firstElementChild.hidden && document.querySelector(`[data-tab="${pageOf(item)}"]:not([hidden])`));
+    const found = here.filter(([, item]) => item.dataset.name.toLowerCase().includes(words)).map(([id, item]) => [id, item.dataset.name, pageName(pageOf(item))]);
+    for (const [id, item] of words ? here : []) for (const name of new Set(settingsIn(item).map(wordsOf))) if (name !== item.dataset.name && name.toLowerCase().includes(words)) found.push([id, name, item.dataset.name, name]);
+    list.replaceChildren(...found.slice(0, 12).map(([id, name, where, setting]) => el('li', {}, el('button', { type: 'button', onclick: () => go(id, setting) }, name, el('small', {}, where)))));
+    if (!found.length) list.append(el('li', { className: 'note' }, 'Nothing here has that name.'));
+  };
+  const go = (id, setting) => {
+    box.close();
+    const item = items[id];
+    if (pageOf(item) === 'setup') setupPart = PART_OF[id] || 'devices';
+    document.querySelector(`[data-tab="${pageOf(item)}"]`).click();
+    requestAnimationFrame(() => {
+      const name = setting && settingsIn(item).find((n) => wordsOf(n) === setting), row = name?.closest('.row') || name;
+      for (let n = name?.parentElement; n && n !== item; n = n.parentElement) if (n.tagName === 'DETAILS') n.open = true;
+      (row || item).scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      const to = name?.control || (name?.tagName === 'SUMMARY' ? name : row?.querySelector('input, select, button'));
+      if (to && !(to.tagName === 'BUTTON' && (TAKES_AWAY.test(to.textContent) || /^(stop|turn off|move to)/i.test(to.textContent)))) to.focus({ preventScroll: true });
+      item.classList.add('found'); setTimeout(() => item.classList.remove('found'), 1600);
+    });
+  };
+  field.value = '';
+  field.oninput = show;
+  field.onkeydown = (e) => { if (e.key === 'Enter') list.querySelector('button')?.click(); };
+  show();
+  box.showModal();
+  field.focus();
+}
+
 document.querySelector('.tabs').onkeydown = (e) => {
   const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
   if (!step) return;
@@ -1363,11 +1645,8 @@ $('dpi').onchange = (e) => setDpi(dpiAt(+e.target.value));
 $('dpiForm').onsubmit = (e) => { e.preventDefault(); setDpi(+$('dpiExact').value); $('dpiExact').blur(); };
 $('spotifyForm').onsubmit = async (e) => {
   e.preventDefault();
-  $('spotifyError').hidden = true;
-  try { data = await api('/api/spotify/connect', { clientId: $('spotifyId').value }); render(); } catch (err) {
-    $('spotifyError').textContent = `${err.message}.`;
-    $('spotifyError').hidden = false;
-  }
+  say('spotifyError', '');
+  try { data = await api('/api/spotify/connect', { clientId: $('spotifyId').value }); render(); } catch (err) { say('spotifyError', err); }
 };
 $('spotifyForget').onclick = async () => { data = await api('/api/spotify/forget', {}); render(); };
 $('gameAuto').onchange = (e) => sendGames('/api/games', { auto: e.target.checked });
@@ -1390,6 +1669,17 @@ $('search').onclick = async () => {
   render();
 };
 $('addBrand').append(...Object.entries(BRANDS).filter(([id]) => id !== 'ha').map(([value, [textContent]]) => el('option', { value, textContent })));
+// A Help button on a card opens its text on the Setup page.
+for (const button of document.querySelectorAll('[data-help]')) {
+  button.setAttribute('aria-label', `Help: ${button.closest('[data-card]').dataset.name}`);
+  button.onclick = () => {
+    setupPart = 'help';
+    document.querySelector('[data-tab="setup"]').click();
+    document.querySelectorAll('.topic').forEach((t) => { t.open = t.id === `help-${button.dataset.help}`; });
+    render();
+    requestAnimationFrame(() => document.querySelector('.topic[open] summary')?.focus());
+  };
+}
 $('addBrand').onchange = () => { $('addHint').textContent = BRANDS[$('addBrand').value][2]; };
 $('addBrand').onchange();
 $('addForm').onsubmit = async (e) => {
@@ -1405,9 +1695,51 @@ $('homeForm').onsubmit = async (e) => {
   button.disabled = false;
 };
 $('homeFind').oninput = buildHome;
+$('screenPick').onchange = async () => { try { data = await api('/api/screen', { id: $('screenPick').value }); } catch { $('screenPick').blur(); } render(); };
 for (const [id, wish] of [['rgbGet', () => 'get'], ['rgbUse', () => ($('rgbUse').checked ? 'on' : 'off')], ['rgbApart', () => ($('rgbApart').checked ? 'apart' : 'together')]]) {
   $(id).addEventListener(id === 'rgbGet' ? 'click' : 'change', async () => { try { data = await api('/api/openrgb', { do: wish() }); } catch (e) { data.openrgb.program.error = e.message; } render(); });
 }
+
+// A copy of the settings, as a file to keep or to take to another PC.
+const copyNote = $('copyNote').textContent;
+let copied = null; // a chosen copy that waits for a second press
+// Something is wrong: the whole text is in view before it is copied.
+let report = '';
+const showReport = () => { const said = $('wrongSaid').value.trim(); $('wrongText').textContent = `${said ? `What happened: ${said}\n\n` : ''}${report}`; };
+$('help-wrong').ontoggle = async () => {
+  if (!$('help-wrong').open) return;
+  $('wrongNote').textContent = '';
+  try { report = (await api('/api/report')).text; } catch (e) { report = ''; $('wrongNote').textContent = `${e.message}.`; }
+  $('wrongCopy').disabled = !report;
+  showReport();
+};
+$('wrongSaid').oninput = () => { $('wrongNote').textContent = ''; showReport(); };
+$('wrongCopy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('wrongText').textContent); $('wrongNote').textContent = 'Copied.'; }
+  catch { getSelection().selectAllChildren($('wrongText')); $('wrongNote').textContent = 'Press Ctrl+C to copy the marked text.'; }
+};
+$('copySave').onclick = async () => {
+  try { $('copyNote').textContent = `Saved in your Downloads folder as \u201c${(await api('/api/copy', {})).name}\u201d.`; } catch (e) { $('copyNote').textContent = `${e.message}.`; }
+};
+// Game modes can close programs, and a copy can be from someone else. So it is said which ones.
+function closes(copy) {
+  const names = [...new Set(Object.values(copy.games?.modes || {}).flatMap((m) => (Array.isArray(m?.close) ? m.close : [])))].map(String);
+  return names.length ? ` Its game modes close ${names.slice(0, 8).join(', ')}${names.length > 8 ? ` and ${names.length - 8} more` : ''}.` : '';
+}
+function dropCopy(words) { copied = null; $('copyUse').textContent = 'Use a copy'; $('copyNote').textContent = words || copyNote; }
+$('copyUse').onclick = async () => {
+  if (!copied) { $('copyFile').value = ''; $('copyFile').click(); return; }
+  try { data = await api('/api/copy/use', { copy: copied }); render(); dropCopy('The copy is in use.'); } catch (e) { dropCopy(`${e.message}.`); }
+};
+$('copyFile').onchange = async () => {
+  const [file] = $('copyFile').files;
+  if (!file) return;
+  try { copied = file.size < 1e6 && JSON.parse(await file.text()); } catch { copied = null; }
+  if (copied?.program !== 'KB.Setup') { dropCopy('That file is not a copy from KB.Setup.'); return; }
+  $('copyUse').textContent = 'Press again';
+  $('copyNote').textContent = `\u201c${file.name}\u201d takes the place of the scenes, colours, schedule and game modes you have now.${closes(copied)}`;
+  setTimeout(() => { if (copied) dropCopy(); }, 15000);
+};
 
 $('quit').onclick = async () => {
   stopped = true;
@@ -1418,7 +1750,7 @@ $('quit').onclick = async () => {
   $('ambient').remove();
   document.body.classList.add('over');
   document.querySelector('main').replaceChildren(el('p', { className: 'stopped',
-    textContent: 'KB.Setup has stopped. Your devices are back to their own lighting. You can close this window.' }));
+    textContent: 'KB.Setup has stopped. Keyboards, mice and strips are back to their own lighting, and lamps stay as they are. You can close this window.' }));
   window.close();
 };
 

@@ -5,7 +5,10 @@
 update-key.private
 config.json
 config.json.tmp
+config.json.bak
+config.damaged.json
 room-lights.log
+room-lights.old.log
 /window
 /openrgb
 /update

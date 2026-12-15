@@ -13,12 +13,15 @@ if (-not $FilesOnly) {
     foreach ($round in 1..40) { if (-not (Get-Running)) { break }; Start-Sleep -Milliseconds 250 }
     Get-Running | Stop-Process -Force
     Start-Sleep 1
+    # The shortcut on the desktop, when it is ours.
+    $desk = "$([Environment]::GetFolderPath('Desktop'))\KB.Setup.lnk"
+    if ((Test-Path $desk) -and (New-Object -ComObject WScript.Shell).CreateShortcut($desk).TargetPath -like "$Target\*") { Remove-Item $desk }
     Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KB.Setup' -ErrorAction SilentlyContinue
 }
 foreach ($link in "$Startup\KB.Setup.lnk", "$Programs\KB.Setup.lnk") { if (Test-Path $link) { Remove-Item $link } }
 Set-Location $env:TEMP
-foreach ($file in [IO.File]::ReadAllLines("$Target\files.txt") + 'config.json', 'config.json.tmp', 'room-lights.log') { Remove-Item -LiteralPath "$Target\$file" -Force -ErrorAction SilentlyContinue }
-foreach ($folder in 'window', 'update', 'openrgb') { Remove-Item -LiteralPath "$Target\$folder" -Recurse -Force -ErrorAction SilentlyContinue }
+foreach ($file in [IO.File]::ReadAllLines("$Target\files.txt") + 'config.json', 'config.json.tmp', 'config.json.bak', 'config.damaged.json', 'room-lights.log', 'room-lights.old.log') { Remove-Item -LiteralPath "$Target\$file" -Force -ErrorAction SilentlyContinue }
+foreach ($folder in 'window', 'update', 'openrgb', 'devices') { Remove-Item -LiteralPath "$Target\$folder" -Recurse -Force -ErrorAction SilentlyContinue }
 # Folders that are empty now, the innermost first.
 foreach ($folder in @(Get-ChildItem $Target -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending | ForEach-Object FullName) + $Target) { if (-not (Get-ChildItem -LiteralPath $folder -Force)) { Remove-Item -LiteralPath $folder } }
 if (-not $FilesOnly) { Write-Host 'KB.Setup is removed.'; Start-Sleep 3 }

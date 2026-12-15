@@ -46,12 +46,23 @@ pub fn meet(brand: &str, ip: &str) -> Res<Value> {
     }
 }
 
+/// The maker's own number of what is at this address.
+pub fn maker_number(spec: &Value, ip: &str) -> Option<String> {
+    match spec["brand"].as_str()? {
+        "daikin" => daikin(ip, "/common/basic_info").ok()?.remove("mac"),
+        "gree" => Gree::who(ip).ok()?["mac"].as_str().map(str::to_string),
+        "plug" if spec["plug"] == "tasmota" => get(ip, "/cm?cmnd=Status%205")?["StatusNET"]["Mac"].as_str().map(str::to_string),
+        "plug" => get(ip, "/shelly")?["mac"].as_str().map(str::to_string),
+        _ => None,
+    }
+}
+
 fn read(spec: &Value, home: &Home) -> Res<Value> {
     let ip = spec["ip"].as_str().unwrap_or("");
     match spec["brand"].as_str().unwrap_or("") {
         "daikin" => Ok(daikin_status(&daikin(ip, "/aircon/get_control_info")?, &daikin(ip, "/aircon/get_sensor_info").unwrap_or_default())),
         "gree" => Gree::of(spec).status(),
-        "plug" => Ok(json!({ "on": plug(spec, None)? })),
+        "plug" => plug_status(spec),
         "ha" => home_status(&home.state(spec["entity"].as_str().unwrap_or(""))?),
         _ => Err("Unknown kind of device".into()),
     }
@@ -106,6 +117,13 @@ impl Air {
         let answer = read(unit, &self.home);
         lock(&self.seen).insert(id, (now(), answer.clone()));
         answer
+    }
+
+    /// Those that were asked how they are in the last two minutes, as their page is open, and whether they answered.
+    pub fn asked(&self) -> Vec<(Value, bool)> {
+        let units = lock(&self.units).clone();
+        let seen = lock(&self.seen);
+        units.into_iter().filter_map(|u| { let (at, answer) = seen.get(u["id"].as_str()?)?; (now() < at + 120_000).then_some((u, answer.is_ok())) }).collect()
     }
 
     /// Every unit with how it is now, all asked at the same time.
@@ -217,9 +235,10 @@ impl Gree {
         }
         Err("The air conditioner does not answer".into())
     }
+    fn who(ip: &str) -> Res<Value> { gree_open(GREE_KEY, &Gree::send(ip, GREE, &json!({ "t": "scan" }))?["pack"]) }
     /// Its number, name and key.
     fn meet(ip: &str) -> Res<(String, String, String)> {
-        let about = gree_open(GREE_KEY, &Gree::send(ip, GREE, &json!({ "t": "scan" }))?["pack"])?;
+        let about = Gree::who(ip)?;
         let mac = about["mac"].as_str().or(about["cid"].as_str()).ok_or("The air conditioner did not say who it is")?.to_string();
         let unit = Gree { ip: ip.into(), port: GREE, mac: mac.clone(), key: GREE_KEY.into() };
         let bound = unit.exchange(&json!({ "mac": mac, "t": "bind", "uid": 0 }), 1).map_err(|_| "This air conditioner has newer software that only answers its own app. It may work through Home Assistant")?;
@@ -268,8 +287,20 @@ fn plug_kind(ip: &str) -> Res<(&'static str, String)> {
     if get(ip, "/cm?cmnd=Power").is_some_and(|v| v.as_object().is_some_and(|m| m.keys().any(|k| k.starts_with("POWER")))) { return Ok(("tasmota", "Tasmota plug".into())); }
     Err(format!("No Shelly or Tasmota plug answers at {ip}"))
 }
-/// Switches it when asked to. Returns whether it is on.
-fn plug(spec: &Value, want: Option<bool>) -> Res<bool> {
+/// Whether it is on, and what hangs on it uses now, in watts. Not every plug measures that.
+fn plug_status(spec: &Value) -> Res<Value> {
+    let ((on, answer), ip) = (plug(spec, None)?, spec["ip"].as_str().unwrap_or(""));
+    let watts = match spec["plug"].as_str().unwrap_or("") {
+        "shelly2" => answer["apower"].as_f64(),
+        "shelly1" => get(ip, "/meter/0").filter(|m| m["is_valid"] != false).and_then(|m| m["power"].as_f64()),
+        _ => get(ip, "/cm?cmnd=Status%208").and_then(|s| s["StatusSNS"]["ENERGY"]["Power"].as_f64()),
+    };
+    let mut status = json!({ "on": on });
+    if let Some(w) = watts.filter(|w| *w >= 0.0) { status["watts"] = w.into(); }
+    Ok(status)
+}
+/// Switches it when asked to. Returns whether it is on, and all that it answered.
+fn plug(spec: &Value, want: Option<bool>) -> Res<(bool, Value)> {
     let ip = spec["ip"].as_str().unwrap_or("");
     let path = match (spec["plug"].as_str().unwrap_or(""), want) {
         ("shelly1", None) => "/relay/0".to_string(),
@@ -280,8 +311,9 @@ fn plug(spec: &Value, want: Option<bool>) -> Res<bool> {
         (_, Some(on)) => format!("/cm?cmnd=Power%20{}", if on { "On" } else { "Off" }),
     };
     let answer = get(ip, &path).ok_or("The plug does not answer")?;
-    if let (Some(on), true) = (want, answer["was_on"].is_boolean()) { return Ok(on); } // that one tells how it was before
-    answer["ison"].as_bool().or(answer["output"].as_bool()).or_else(|| answer.as_object()?.iter().find(|(k, _)| k.starts_with("POWER")).map(|(_, v)| v == "ON")).ok_or_else(|| "The plug sent an unknown answer".into())
+    if let (Some(on), true) = (want, answer["was_on"].is_boolean()) { return Ok((on, answer)); } // that one tells how it was before
+    let on = answer["ison"].as_bool().or(answer["output"].as_bool()).or_else(|| answer.as_object()?.iter().find(|(k, _)| k.starts_with("POWER")).map(|(_, v)| v == "ON")).ok_or("The plug sent an unknown answer")?;
+    Ok((on, answer))
 }
 
 // ---- Home Assistant ----

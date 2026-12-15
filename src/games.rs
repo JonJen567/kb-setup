@@ -160,7 +160,7 @@ pub trait Room: Send + Sync {
 }
 
 #[derive(Default)]
-struct Watch { looked: bool, ignored: Option<String>, last_seen: Option<u64>, next_look: u64 }
+struct Watch { looked: bool, strange: Vec<String>, ignored: Option<String>, last_seen: Option<u64>, next_look: u64 }
 
 pub struct Games {
     /// auto; types: game key to 'multiplayer', 'story' or 'none'; seen: games met that are in no library, key to name; modes;
@@ -170,6 +170,7 @@ pub struct Games {
     room: Box<dyn Room>,
     notes: Mutex<Vec<String>>,
     steam: Mutex<Vec<SteamGame>>,
+    library: fn() -> Vec<SteamGame>, // reads Steam's list; a test gives its own
     watch: Mutex<Watch>,
     turn: Mutex<()>,
     working: AtomicUsize,
@@ -184,7 +185,7 @@ impl Games {
         let map = |key: &str| if saved[key].is_object() { saved[key].clone() } else { json!({}) };
         let data = json!({ "auto": saved["auto"] != false, "types": map("types"), "seen": map("seen"), "modes": modes, "owed": map("owed"), "active": saved["active"] });
         Games {
-            data: Mutex::new(data), room, notes: Mutex::default(), steam: Mutex::default(), watch: Mutex::default(), turn: Mutex::default(),
+            data: Mutex::new(data), room, notes: Mutex::default(), steam: Mutex::default(), library: steam_games, watch: Mutex::default(), turn: Mutex::default(),
             working: AtomicUsize::new(0), listen,
         }
     }
@@ -200,7 +201,7 @@ impl Games {
 
     /// Read again each time the page opens, as games come and go.
     pub fn library(&self) -> Value {
-        let steam = steam_games();
+        let steam = (self.library)();
         *lock(&self.steam) = steam.clone();
         let data = self.saved();
         let mut all: HashMap<String, String> = HashMap::new();
@@ -242,7 +243,13 @@ impl Games {
         let mut w = lock(&self.watch);
         if !w.looked {
             w.looked = true;
-            if lock(&self.steam).is_empty() { *lock(&self.steam) = steam_games(); }
+            if lock(&self.steam).is_empty() { *lock(&self.steam) = (self.library)(); }
+        }
+        // A game that was installed since: the list is read again, once for each program that is in none of its folders.
+        let strange: Vec<String> = { let steam = lock(&self.steam); programs.iter().map(|p| p.to_lowercase()).filter(|p| p.contains("\\steamapps\\common\\") && !steam.iter().any(|g| p.starts_with(&g.folder)) && !w.strange.contains(p)).collect() };
+        if !strange.is_empty() && w.strange.len() < 500 {
+            w.strange.extend(strange);
+            *lock(&self.steam) = (self.library)();
         }
         let running: Vec<Game> = { let steam = lock(&self.steam); programs.iter().filter_map(|p| game_of(p, &steam)).collect() };
         if w.ignored.as_ref().is_some_and(|i| !running.iter().any(|g| g.key == *i)) { w.ignored = None; }
@@ -385,6 +392,25 @@ impl Games {
         self.in_turn(|| if self.active() { self.undo() });
     }
 
+    /// The modes and kinds of games from a copy. Nothing is changed when something in it is invalid.
+    pub fn put_back(&self, copy: &Value) -> Res<()> {
+        let mut d = lock(&self.data);
+        let mut next = d.clone();
+        if copy["auto"].is_boolean() { next["auto"] = copy["auto"].clone(); }
+        for m in MODES {
+            for (key, value) in copy["modes"][m].as_object().into_iter().flatten() {
+                if next["modes"][m].get(key.as_str()).is_none() { continue; }
+                if !rule(key, value) { return Err(format!("The copy is damaged: Invalid value for {key}")); }
+                next["modes"][m][key] = value.clone();
+            }
+        }
+        for (key, kind) in copy["types"].as_object().into_iter().flatten().take(2000) {
+            if key.encode_utf16().count() <= 100 && kind.as_str().is_some_and(|k| MODES.contains(&k) || k == "none") { next["types"][key] = kind.clone(); }
+        }
+        *d = next;
+        Ok(())
+    }
+
     pub fn change(&self, wish: &Value) -> Res<()> {
         let none = Map::new();
         let wish = wish.as_object().unwrap_or(&none);
@@ -431,6 +457,23 @@ mod tests {
     }
     fn settle(g: &Games) { for _ in 0..200 { sleep(10); if !g.busy() { return; } } panic!("still busy"); }
     fn level(d: &Desk, id: &str) -> f64 { lock(&d.levels)[id].0 }
+
+    #[test]
+    fn a_game_installed_since_the_start_is_found() {
+        static READ: AtomicUsize = AtomicUsize::new(0);
+        let game = |n: &str| SteamGame { game: Game { key: format!("steam-{n}"), name: n.into() }, folder: format!("d:\\steam\\steamapps\\common\\{n}\\") };
+        let mut g = Games::with(&Value::Null, Box::new(Arc::new(Desk::default())), 50);
+        g.library = || { READ.fetch_add(1, Ordering::SeqCst); vec![SteamGame { game: Game { key: "steam-new".into(), name: "new".into() }, folder: "d:\\steam\\steamapps\\common\\new\\".into() }] };
+        *lock(&g.steam) = vec![game("old")];
+        let g = Arc::new(g);
+        let run = |file: &str| Some(vec![format!("D:\\Steam\\steamapps\\common\\{file}")]);
+        for t in 0..60 { g.tick(run("a tool\\tool.exe"), 1000 + t * 1000); }
+        assert_eq!(READ.load(Ordering::SeqCst), 1, "a program that is in no list asks for it once, not each second");
+        assert!(!g.active());
+        g.tick(run("new\\game.exe"), 100_000);
+        settle(&g);
+        assert!(g.active());
+    }
 
     #[test]
     fn a_mode_starts_with_the_game_and_puts_back_only_what_was_not_touched() {

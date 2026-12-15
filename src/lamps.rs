@@ -46,6 +46,17 @@ pub fn meet(brand: &str, ip: &str) -> Res<Value> {
     }
     Ok(spec)
 }
+/// The maker's own number of what is at this address.
+pub fn maker_number(spec: &Value, ip: &str) -> Option<String> {
+    let words = |v: &Value| v.as_str().map(str::to_string);
+    match spec["brand"].as_str()? {
+        "wled" => words(&wled_about(ip).ok()?["mac"]),
+        "govee" => crate::search::govee_numbers().into_iter().find(|(at, _)| at == ip).map(|(_, number)| number),
+        "nanoleaf" => { let mut s = spec.clone(); s["ip"] = ip.into(); words(&nanoleaf(&s, "GET", "", "").ok()?["serialNo"]) } // another one does not know our key
+        "lifx" => Some(Lifx::new(ip).ok()?.state().ok()?.number),
+        _ => None,
+    }
+}
 fn name(spec: &mut Value, given: &Value) {
     let given: String = given.as_str().unwrap_or("").trim().chars().take(40).collect();
     if !given.is_empty() { spec["name"] = given.into(); }
@@ -67,7 +78,7 @@ pub fn device(spec: &Value, home: &Arc<Home>) -> Res<(Info, Box<dyn Device>)> {
             ("panels", panels.iter().map(|p| p[1].as_f64().unwrap_or(0.5)).collect(), 100, 5000, Box::new(Nanoleaf { spec: spec.clone(), before: None, socket: None }))
         }
         "lifx" => ("lamp", middle, 150, 10_000, Box::new(Lifx::new(&ip)?)),
-        "ha" => ("lamp", middle, 1000, 60_000, Box::new(HomeLamp { home: home.clone(), entity: words("entity"), color: spec["color"] == true, dimmable: spec["dimmable"] == true })),
+        "ha" => ("lamp", middle, 1000, u64::MAX, /* only changes: else a lamp switched off by hand would come on again */ Box::new(HomeLamp { home: home.clone(), entity: words("entity"), color: spec["color"] == true, dimmable: spec["dimmable"] == true })),
         _ => return Err("Unknown kind of light".into()),
     };
     let mut info = Info::new(&words("id"), &words("name"), positions, interval, keep);
@@ -119,11 +130,11 @@ impl Device for Wled {
 const GOVEE: u16 = 4003;
 const GOVEE_ANSWERS: u16 = 4002;
 static ONE: Mutex<()> = Mutex::new(()); // only one can listen on that port
-struct Govee { ip: String, socket: UdpSocket, on: Option<bool>, before: Option<Value> }
+struct Govee { ip: String, socket: UdpSocket, on: Option<bool>, before: Option<Value>, answered: bool }
 
 pub fn govee_message(cmd: &str, data: Value) -> Vec<u8> { json!({ "msg": { "cmd": cmd, "data": data } }).to_string().into_bytes() }
 impl Govee {
-    fn new(ip: &str) -> Res<Govee> { Ok(Govee { ip: ip.into(), socket: udp()?, on: None, before: None }) }
+    fn new(ip: &str) -> Res<Govee> { Ok(Govee { ip: ip.into(), socket: udp()?, on: None, before: None, answered: false }) }
     fn tell(&self, cmd: &str, data: Value) -> Res<()> { self.socket.send_to(&govee_message(cmd, data), (self.ip.as_str(), GOVEE)).map(|_| ()).map_err(text) }
     fn status(&mut self) -> Res<Value> {
         let _one = lock(&ONE);
@@ -140,11 +151,15 @@ impl Govee {
     }
 }
 impl Device for Govee {
+    fn doubt(&self) -> &'static str { if !self.answered { "Added, but it did not answer. If it stays dark, check its address and LAN Control." } else { "" } }
     fn connect(&mut self) -> Res<()> {
-        if self.before.is_none() { self.before = self.status().ok(); }
+        // Asked twice, as such a question can get lost on the way.
+        if self.before.is_none() { self.before = self.status().or_else(|_| self.status()).ok(); self.answered = self.before.is_some(); }
         self.on = None;
         Ok(())
     }
+    /// It never says that something went wrong. Until it has answered once, it is asked again, so that the page can stop doubting it.
+    fn check(&mut self) -> Res<()> { if !self.answered { self.answered = self.status().is_ok(); } Ok(()) }
     fn send(&mut self, colors: &[Rgb]) -> Res<()> {
         let (color, level) = apart(&colors[0]);
         let on = level > 0.0;
@@ -229,7 +244,7 @@ const STATE: u16 = 107;
 const SET_POWER: u16 = 117;
 struct Lifx { ip: String, socket: UdpSocket, on: Option<bool>, before: Option<LifxState> }
 #[derive(Clone, Debug, PartialEq)]
-pub struct LifxState { hsbk: [u16; 4], power: u16, pub name: String }
+pub struct LifxState { hsbk: [u16; 4], power: u16, pub name: String, number: String }
 
 pub fn lifx_message(kind: u16, body: &[u8]) -> Vec<u8> {
     const SOURCE: u32 = 0x5350_424b; // any number but 0: the lamp then answers only this socket
@@ -240,7 +255,7 @@ pub fn lifx_state(data: &[u8]) -> Option<LifxState> {
     if word(32)? != STATE { return None; }
     let name = data.get(48..80)?;
     let name = String::from_utf8_lossy(&name[..name.iter().position(|b| *b == 0).unwrap_or(32)]).into_owned();
-    Some(LifxState { hsbk: [word(36)?, word(38)?, word(40)?, word(42)?], power: word(46)?, name })
+    Some(LifxState { hsbk: [word(36)?, word(38)?, word(40)?, word(42)?], power: word(46)?, name, number: data.get(8..14)?.iter().map(|b| format!("{b:02x}")).collect() })
 }
 /// Hue, saturation, brightness and the warmth of white, as LIFX writes them.
 pub fn lifx_color(rgb: &Rgb) -> [u16; 4] {

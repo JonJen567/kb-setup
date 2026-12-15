@@ -1,5 +1,4 @@
 //! What the app asks Windows: open programs and their windows, a tiny copy of the screen, idle time, icons, the clock.
-use crate::picture::{HEIGHT, WIDTH};
 use crate::util::{base64, file_name, stem, wide};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
@@ -36,6 +35,23 @@ pub fn clock() -> (String, String, i64) {
     (time.clone(), format!("{}-{}-{} {time}", t.wYear, t.wMonth, t.wDay), t.wDayOfWeek as i64)
 }
 
+/// Today, as 2026-01-31.
+pub fn day() -> String {
+    let t = unsafe { GetLocalTime() };
+    format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+}
+
+/// The day of the year from 1, and how many minutes this PC's clock is ahead of London's winter time.
+pub fn day_of_year() -> (u32, i64) {
+    use windows::Win32::System::SystemInformation::GetSystemTime;
+    let (here, there) = unsafe { (GetLocalTime(), GetSystemTime()) };
+    let minutes = |t: windows::Win32::Foundation::SYSTEMTIME| t.wHour as i64 * 60 + t.wMinute as i64;
+    let ahead = (minutes(here) - minutes(there) + 7).div_euclid(15) * 15; // every zone is a whole number of quarters, and the minute may change in between
+    let leap = here.wYear % 4 == 0 && (here.wYear % 100 != 0 || here.wYear % 400 == 0);
+    let before = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][here.wMonth.clamp(1, 12) as usize - 1];
+    (before + here.wDay as u32 + (leap && here.wMonth > 2) as u32, if ahead > 840 { ahead - 1440 } else if ahead < -720 { ahead + 1440 } else { ahead })
+}
+
 /// The screens from left to right, and whether this is a laptop, for the picture of the desk.
 pub fn desk() -> serde_json::Value {
     use serde_json::json;
@@ -56,11 +72,43 @@ pub fn desk() -> serde_json::Value {
     json!({ "screens": screens, "laptop": power.BatteryFlag != 255 && power.BatteryFlag & 128 == 0 }) // 128: no battery
 }
 
-/// Seconds since the keyboard or mouse was used.
+/// Seconds since the keyboard or mouse was used. None while a program asks Windows to keep the screen on, as players do during a film.
 pub fn idle_seconds() -> u64 {
+    use windows::Win32::System::Power::{CallNtPowerInformation, SystemExecutionState, ES_DISPLAY_REQUIRED};
+    let mut asks = 0u32;
+    let known = unsafe { CallNtPowerInformation(SystemExecutionState, None, 0, Some(&mut asks as *mut _ as *mut _), 4) };
+    if known.is_ok() && asks & ES_DISPLAY_REQUIRED.0 != 0 { return 0; }
     let mut last = LASTINPUTINFO { cbSize: 8, dwTime: 0 };
     if !unsafe { GetLastInputInfo(&mut last) }.as_bool() { return 0; }
     unsafe { GetTickCount() }.wrapping_sub(last.dwTime) as u64 / 1000
+}
+
+/// Windows' own folder with its programs, such as C:\Windows\System32. Asked from Windows, as anyone can change what SystemRoot says.
+pub fn system_folder() -> Option<String> {
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut b = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(Some(&mut b)) } as usize;
+    (1..b.len()).contains(&n).then(|| String::from_utf16_lossy(&b[..n]))
+}
+
+/// The number Windows knows the person signed in by: S-1-5-21-...
+pub fn my_sid() -> Option<String> {
+    use windows::Win32::Security::{GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut room = [0u64; 32]; // a number is 68 bytes at most, after a few words about it
+    let sid: Vec<u8> = unsafe {
+        let mut token = Default::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut size = 0;
+        let got = GetTokenInformation(token, TokenUser, Some(room.as_mut_ptr() as *mut c_void), std::mem::size_of_val(&room) as u32, &mut size);
+        let _ = CloseHandle(token);
+        got.ok()?;
+        let sid = (*(room.as_ptr() as *const TOKEN_USER)).User.Sid;
+        std::slice::from_raw_parts(sid.0 as *const u8, GetLengthSid(sid) as usize).to_vec()
+    };
+    // Its version, how many parts, six bytes that say whose it is, then four bytes for each part.
+    let whose = sid.get(2..8)?.iter().fold(0u64, |n, b| n << 8 | *b as u64);
+    Some(sid.get(8..)?.chunks_exact(4).fold(format!("S-{}-{whose}", sid[0]), |s, p| format!("{s}-{}", u32::from_le_bytes([p[0], p[1], p[2], p[3]]))))
 }
 
 /// A text from this person's part of the registry.
@@ -76,6 +124,13 @@ fn registry_words(root: HKEY, key: &str, name: &str) -> Option<String> {
     let (key, name) = (wide(key), wide(name));
     let (mut buf, mut size) = ([0u16; 1024], 2048u32);
     unsafe { RegGetValueW(root, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut size)) }.is_ok().then(|| until_zero(&buf))
+}
+/// Windows' own number, such as "11 25H2 (26200.1742)".
+pub fn version() -> String {
+    const KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let words = |name: &str| registry_words(HKEY_LOCAL_MACHINE, KEY, name).unwrap_or_default();
+    let build = words("CurrentBuild");
+    format!("{} {} ({build}.{})", if build.parse::<u32>().unwrap_or(0) >= 22000 { 11 } else { 10 }, words("DisplayVersion"), registry_number(HKEY_LOCAL_MACHINE, KEY, "UBR").unwrap_or(0))
 }
 /// The names of the keys in a key.
 fn registry_keys(root: HKEY, key: &str) -> Vec<String> {
@@ -123,7 +178,9 @@ pub fn installed() -> Vec<(String, String)> {
 pub fn known_folder(name: &str) -> Option<PathBuf> {
     let id = match name {
         "Downloads" => FOLDERID_Downloads, "Desktop" => FOLDERID_Desktop, "Documents" => FOLDERID_Documents,
-        "Pictures" => FOLDERID_Pictures, "Videos" => FOLDERID_Videos, "Music" => FOLDERID_Music, _ => return None,
+        "Pictures" => FOLDERID_Pictures, "Videos" => FOLDERID_Videos, "Music" => FOLDERID_Music,
+        "ProgramFiles" => FOLDERID_ProgramFiles, // everyone's: only administrators can write there
+        _ => return None,
     };
     unsafe {
         let path = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok()?;
@@ -270,8 +327,9 @@ pub fn description(file: &str) -> Option<String> {
         let value = |path: &str| -> Option<&[u16]> {
             let path = wide(path);
             let (mut at, mut length) = (std::ptr::null_mut(), 0u32);
-            (VerQueryValueW(data.as_ptr() as *const c_void, PCWSTR(path.as_ptr()), &mut at, &mut length).as_bool() && length > 0 && !at.is_null())
-                .then(|| std::slice::from_raw_parts(at as *const u16, length as usize))
+            if !VerQueryValueW(data.as_ptr() as *const c_void, PCWSTR(path.as_ptr()), &mut at, &mut length).as_bool() || at.is_null() { return None; }
+            let room = (data.as_ptr() as usize + data.len()).saturating_sub(at as usize) / 2; // for some values the length is in bytes, which is twice as many
+            Some(std::slice::from_raw_parts(at as *const u16, (length as usize).min(room))).filter(|t| !t.is_empty())
         };
         // The languages it has names in, then those that are usual when it doesn't say.
         let own = value("\\VarFileInfo\\Translation").map(|t| format!("{:04x}{:04x}", t[0], *t.get(1).unwrap_or(&0x04b0)));
@@ -286,19 +344,26 @@ pub fn apps() -> Vec<(String, String, u64)> {
     let mut seen = HashSet::new();
     let mut found: Vec<(String, String, u64)> = windows().into_iter().filter(|(_, file)| seen.insert(stem(file).to_lowercase()))
         .map(|(_, file)| (stem(&file).to_string(), description(&file).unwrap_or_else(|| stem(&file).to_string()), 0)).collect();
+    for (id, name) in running_programs() {
+        if let Some(app) = found.iter_mut().find(|a| a.0.eq_ignore_ascii_case(stem(&name))) { app.2 += unsafe { memory_of(id) }; }
+    }
+    for app in &mut found { app.2 /= 1 << 20; }
+    found
+}
+/// Everything that is running, as (id, file name).
+pub fn running_programs() -> Vec<(u32, String)> {
+    let mut all = Vec::new();
     unsafe {
-        let Ok(list) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
+        let Ok(list) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return all };
         let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(list, &mut entry).is_ok();
         while more {
-            let name = until_zero(&entry.szExeFile);
-            if let Some(app) = found.iter_mut().find(|a| a.0.eq_ignore_ascii_case(stem(&name))) { app.2 += memory_of(entry.th32ProcessID); }
+            all.push((entry.th32ProcessID, until_zero(&entry.szExeFile)));
             more = Process32NextW(list, &mut entry).is_ok();
         }
         let _ = CloseHandle(list);
     }
-    for app in &mut found { app.2 /= 1 << 20; }
-    found
+    all
 }
 unsafe fn memory_of(id: u32) -> u64 {
     let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else { return 0 };
@@ -347,9 +412,9 @@ fn playing_titles(browser: &str) -> Option<Vec<String>> {
 }
 
 /// A picture in memory that Windows can draw into: four bytes per pixel, blue green red alpha.
-struct Canvas { dc: HDC, bitmap: HBITMAP, old: HGDIOBJ, bits: *mut u8, size: usize }
+pub struct Canvas { pub dc: HDC, bitmap: HBITMAP, old: HGDIOBJ, bits: *mut u8, size: usize }
 impl Canvas {
-    fn new(width: usize, height: usize) -> Option<Canvas> {
+    pub fn new(width: usize, height: usize) -> Option<Canvas> {
         unsafe {
             let mut info = BITMAPINFO::default();
             info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: width as i32, biHeight: -(height as i32), biPlanes: 1, biBitCount: 32, ..Default::default() };
@@ -359,29 +424,10 @@ impl Canvas {
             Some(Canvas { dc, bitmap, old: SelectObject(dc, bitmap.into()), bits: bits as *mut u8, size: width * height * 4 })
         }
     }
-    fn pixels(&self) -> Vec<u8> { unsafe { let _ = GdiFlush(); std::slice::from_raw_parts(self.bits, self.size).to_vec() } }
+    pub fn pixels(&self) -> Vec<u8> { unsafe { let _ = GdiFlush(); std::slice::from_raw_parts(self.bits, self.size).to_vec() } }
 }
 impl Drop for Canvas {
     fn drop(&mut self) { unsafe { SelectObject(self.dc, self.old); let _ = DeleteObject(self.bitmap.into()); let _ = DeleteDC(self.dc); } }
-}
-
-/// Makes tiny copies of the main screen. Nothing is stored or sent anywhere.
-pub struct Screen(Canvas);
-impl Screen {
-    pub fn new() -> Option<Screen> {
-        let canvas = Canvas::new(WIDTH, HEIGHT)?;
-        unsafe { SetStretchBltMode(canvas.dc, COLORONCOLOR) }; // fast sampling
-        Some(Screen(canvas))
-    }
-    pub fn copy(&self) -> Option<Vec<u8>> {
-        unsafe {
-            let desktop = GetDC(None);
-            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            let ok = StretchBlt(self.0.dc, 0, 0, WIDTH as i32, HEIGHT as i32, Some(desktop), 0, 0, w, h, SRCCOPY).as_bool();
-            ReleaseDC(None, desktop);
-            ok.then(|| self.0.pixels())
-        }
-    }
 }
 
 /// The icon of a program file as a PNG in base64.
@@ -428,3 +474,27 @@ fn png(rgba: &[u8], size: usize) -> Vec<u8> {
 /// Whether a process of this name runs now.
 #[allow(dead_code)]
 pub fn is_open(name: &str) -> bool { programs().iter().any(|p| file_name(p).eq_ignore_ascii_case(name)) }
+
+/// A short notice from Windows, such as a battery running low. It comes as a balloon from a small icon that is
+/// there only while it shows; Windows 11 turns it into an ordinary notification, held back during games
+/// by Windows' own "do not disturb".
+pub fn notice(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, LoadIconW, HWND_MESSAGE, IDI_WARNING, WINDOW_EX_STYLE, WINDOW_STYLE};
+    let (title, text) = (title.to_string(), text.to_string());
+    std::thread::spawn(move || unsafe {
+        let class = wide("STATIC");
+        let Ok(owner) = CreateWindowExW(WINDOW_EX_STYLE(0), PCWSTR(class.as_ptr()), PCWSTR::null(), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) else { return };
+        let mut data = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: owner, uID: 1, uFlags: NIF_INFO | NIF_ICON | NIF_TIP, ..Default::default() };
+        if let Ok(icon) = LoadIconW(None, IDI_WARNING) { data.hIcon = icon; }
+        let put = |into: &mut [u16], from: &str| { for (i, c) in from.encode_utf16().take(into.len() - 1).enumerate() { into[i] = c; } };
+        put(&mut data.szTip, "KB.Setup");
+        put(&mut data.szInfoTitle, &title);
+        put(&mut data.szInfo, &text);
+        data.dwInfoFlags = NIIF_WARNING;
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+        let _ = DestroyWindow(owner);
+    });
+}

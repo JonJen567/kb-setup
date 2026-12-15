@@ -85,8 +85,12 @@ pub fn is_ours(kind: Option<&str>, name: &str, location: &str) -> bool {
         let here: Vec<_> = all().unwrap_or_default().into_iter().filter(is_keyboard).collect();
         return here.iter().any(|d| !lock(&LEFT).contains(&format!("vid_{:04x}&pid_{:04x}", d.vendor_id(), d.product_id())));
     }
+    own_driver(&l) || crate::devfile::files().iter().any(|f| l.contains(&format!("vid_{:04x}&pid_{:04x}", f.vid, f.pid))) // a device file wins over OpenRGB too
+}
+/// The devices that one of the drivers here is made for.
+pub fn own_driver(usb: &str) -> bool {
     ["vid_046d&pid_c33f", "vid_046d&pid_c539", "vid_046d&pid_c088", "vid_1532&pid_0c01", "vid_1532&pid_0c02", "vid_054c&pid_0ce6", "vid_054c&pid_0df2", "vid_054c&pid_05c4", "vid_054c&pid_09cc", "vid_054c&pid_0ba0", "vid_103c&pid_84fd"]
-        .iter().any(|id| l.contains(id))
+        .iter().any(|id| usb.contains(id))
 }
 
 // ---- Logitech ----
@@ -128,18 +132,20 @@ impl Hidpp {
         self.send(feature, function, params)?;
         let tag = function << 4 | SW_ID;
         let deadline = now() + 2500;
+        let mut busy = false;
         while now() < deadline {
             let n = self.hid.read_timeout(&mut r, deadline.saturating_sub(now()).max(1) as i32).map_err(text)?;
             if n < 5 || r[1] != self.index { continue; }
             if r[2] == 0xff && r[3] == feature && r[4] == tag && r[5] == BUSY { // it is still at work on something else
+                busy = true;
                 sleep(40);
                 self.send(feature, function, params)?;
                 continue;
             }
-            if r[2] == 0xff && r[3] == feature && r[4] == tag { return Err(format!("Device refused the command (HID++ error {})", r[5])); }
+            if r[2] == 0xff && r[3] == feature && r[4] == tag { return Err(format!("The device said no (code {})", r[5])); }
             if r[2] == feature && r[3] == tag { return Ok([&r[4..n], &[0; 16]].concat()); }
         }
-        Err("Asleep or switched off".into())
+        Err(if busy { "Busy with another program, such as G HUB. Close that one" } else { "Asleep or switched off" }.into())
     }
 
     fn feature(&self, id: u16) -> Res<u8> {
@@ -161,6 +167,7 @@ const ROWS: &[(f64, &[u8])] = &[
     (16.2, &[77, 78, 76]), (20.0, &[95]), (21.5, &[96]),
 ];
 const LAST: usize = 22;
+const G815: u16 = 0xc33f;
 
 pub fn key_columns() -> Vec<Vec<u8>> {
     let mut columns = vec![Vec::new(); LAST + 1];
@@ -170,13 +177,29 @@ pub fn key_columns() -> Vec<Vec<u8>> {
     columns
 }
 
+/// The columns of a keyboard that tells which keys it has, with their places: one without a number pad ends earlier, and one without
+/// G keys begins later. The answers hold one bit for each key, from the third byte on. Keys that the table above does not know
+/// get the colour of the middle. None when the answers make no sense, as no keyboard has that few keys.
+pub fn columns_of(answers: &[Vec<u8>]) -> Option<(Vec<Vec<u8>>, Vec<f64>)> {
+    let bits: Vec<u8> = answers.iter().flat_map(|a| a.get(2..16).unwrap_or(&[]).to_vec()).collect();
+    let has = |id: u8| bits.get(id as usize / 8).is_some_and(|b| b >> (id % 8) & 1 == 1);
+    let mut columns: Vec<(usize, Vec<u8>)> = key_columns().into_iter().enumerate()
+        .map(|(i, ids)| (i, ids.into_iter().filter(|id| has(*id)).collect::<Vec<u8>>())).filter(|(_, ids)| !ids.is_empty()).collect();
+    if columns.iter().map(|(_, ids)| ids.len()).sum::<usize>() < 40 { return None; }
+    let middle = columns.len() / 2;
+    columns[middle].1.extend((1..255).filter(|id| has(*id) && !ROWS.iter().any(|(_, ids)| ids.contains(id))));
+    let places = columns.iter().map(|(i, _)| column_place(*i as f64)).collect();
+    Some((columns.into_iter().map(|(_, ids)| ids).collect(), places))
+}
+fn column_place(column: f64) -> f64 { 0.1 + 0.5 * (column / LAST as f64) }
+
 /// Logitech keyboards such as the G815: per-key colour (feature 0x8081) with software control taken
 /// through 0x8071. Everything here lives in the keyboard's RAM, not its flash. A keyboard without
 /// these features is left to OpenRGB.
 pub struct Keyboard { dev: Option<(Hidpp, u8, u8)>, columns: Vec<Vec<u8>>, info: Arc<Mutex<Info>> }
 impl Keyboard {
     pub fn new(info: Arc<Mutex<Info>>) -> Keyboard { Keyboard { dev: None, columns: key_columns(), info } }
-    pub fn info() -> Info { Info::new("keyboard", "Logitech keyboard", (0..=LAST).map(|i| 0.1 + 0.5 * (i as f64 / LAST as f64)).collect(), 80, 5000) }
+    pub fn info() -> Info { Info::new("keyboard", "Logitech keyboard", (0..=LAST).map(|i| column_place(i as f64)).collect(), 80, 5000) }
 }
 impl Device for Keyboard {
     fn connect(&mut self) -> Res<()> {
@@ -187,6 +210,12 @@ impl Device for Keyboard {
         let (effects, keys) = features?;
         take(&found);
         if let Some(name) = dev.name() { lock(&self.info).name = name; }
+        if found.product_id() != G815 { // the table was made for that one
+            let told: Res<Vec<_>> = (0..3).map(|part| dev.request(keys, 0, &[0, 0, part])).collect();
+            let (columns, places) = told.ok().and_then(|t| columns_of(&t)).unwrap_or_else(|| (key_columns(), Keyboard::info().positions));
+            self.columns = columns;
+            lock(&self.info).positions = places;
+        }
         dev.request(effects, 5, &[1, 3, 5])?; // stop the onboard effect
         self.dev = Some((dev, effects, keys));
         Ok(())
@@ -484,4 +513,45 @@ impl Device for PcLogo {
     fn send(&mut self, colors: &[Rgb]) -> Res<()> { self.hid.as_ref().ok_or(NOT_HERE)?.write(&logo_packet(bytes(&colors[0]))).map(|_| ()).map_err(text) }
     // The controller cannot be asked what it showed before, so the last colour stays.
     fn close(&mut self) { self.hid = None; }
+}
+
+// ---- For device files (devfile.rs) ----
+
+pub fn list() -> Vec<DeviceInfo> { all().unwrap_or_default() }
+pub fn open_info(d: &DeviceInfo) -> Res<HidDevice> { open(d) }
+pub fn take_info(d: &DeviceInfo) { take(d) }
+
+/// USB ids of what OpenRGB has, driven or not, so that it is not offered as a device without a driver.
+static OPENRGB_HAS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub fn note_openrgb(location: &str) {
+    let l = location.to_lowercase();
+    if let Some(at) = l.find("vid_") {
+        let id: String = l[at..].chars().take(17).collect();
+        let mut list = lock(&OPENRGB_HAS);
+        if id.len() == 17 && !list.contains(&id) { list.push(id); }
+    }
+}
+pub fn seen_by_openrgb(usb: &str) -> bool { lock(&OPENRGB_HAS).iter().any(|id| id == usb) }
+
+/// HID usage numbers of the keys, by the names browsers give them (KeyboardEvent.code).
+const KEY_CODES: &[(&str, u8)] = &[("Enter", 40), ("Escape", 41), ("Backspace", 42), ("Tab", 43), ("Space", 44), ("Minus", 45), ("Equal", 46), ("BracketLeft", 47),
+    ("BracketRight", 48), ("Backslash", 49), ("IntlHash", 50), ("Semicolon", 51), ("Quote", 52), ("Backquote", 53), ("Comma", 54), ("Period", 55), ("Slash", 56),
+    ("CapsLock", 57), ("PrintScreen", 70), ("ScrollLock", 71), ("Pause", 72), ("Insert", 73), ("Home", 74), ("PageUp", 75), ("Delete", 76), ("End", 77),
+    ("PageDown", 78), ("ArrowRight", 79), ("ArrowLeft", 80), ("ArrowDown", 81), ("ArrowUp", 82), ("NumLock", 83), ("NumpadDivide", 84), ("NumpadMultiply", 85),
+    ("NumpadSubtract", 86), ("NumpadAdd", 87), ("NumpadEnter", 88), ("Numpad0", 98), ("NumpadDecimal", 99), ("IntlBackslash", 100), ("ContextMenu", 101),
+    ("ControlLeft", 224), ("ShiftLeft", 225), ("AltLeft", 226), ("MetaLeft", 227), ("ControlRight", 228), ("ShiftRight", 229), ("AltRight", 230), ("MetaRight", 231)];
+pub fn key_usage(code: &str) -> Option<u8> {
+    let tail = |prefix: &str| code.strip_prefix(prefix).and_then(|t| t.parse::<u8>().ok());
+    if let Some(letter) = code.strip_prefix("Key").filter(|t| t.len() == 1).and_then(|t| t.chars().next()).filter(char::is_ascii_uppercase) { return Some(4 + (letter as u8 - b'A')); }
+    if let Some(n) = tail("Digit").filter(|n| *n <= 9) { return Some(if n == 0 { 39 } else { 29 + n }); }
+    if let Some(n) = tail("Numpad").filter(|n| (1..=9).contains(n)) { return Some(88 + n); }
+    if let Some(n) = tail("F").filter(|n| (1..=12).contains(n)) { return Some(57 + n); }
+    KEY_CODES.iter().find(|(c, _)| *c == code).map(|(_, u)| *u)
+}
+/// Where a key is on a full keyboard, as the keyboard driver above places its lights: 0.1 on the left to 0.6 on the right.
+pub fn key_place(code: &str) -> Option<f64> {
+    let usage = key_usage(code)?;
+    let id = if usage >= 224 { usage - 120 } else { usage - 3 };
+    ROWS.iter().find_map(|(start, ids)| ids.iter().position(|i| *i == id).map(|at| (start + at as f64).min(LAST as f64)))
+        .map(column_place)
 }

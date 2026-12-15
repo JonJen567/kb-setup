@@ -71,23 +71,45 @@ impl Patience {
     }
 }
 
-pub fn run() -> Vec<Value> {
-    let Some(me) = own_address() else { return Vec::new() };
-    type Job = Box<dyn FnOnce(String) -> Vec<Value> + Send>;
-    let jobs: Vec<Job> = vec![
-        Box::new(|me| named(&me, &NAMES)),
-        Box::new(move |me| ask(&me, 4002, &[(crate::lamps::govee_message("scan", json!({ "account_topic": "reserve" })), "239.255.255.250", 4001)], |d, ip| {
-            let v: Value = serde_json::from_slice(d).ok()?;
-            (v["msg"]["cmd"] == "scan").then(|| one("govee", ip, v["msg"]["data"]["sku"].as_str().unwrap_or("")))?
-        })),
-        Box::new(move |me| ask(&me, 0, &[(crate::lamps::lifx_message(101, &[]), ALL, 56700)], |d, ip| one("lifx", ip, &crate::lamps::lifx_state(d)?.name))),
-        Box::new(move |me| ask(&me, 0, &[(b"DAIKIN_UDP/common/basic_info".to_vec(), ALL, 30050)], |d, ip| {
+type Job = Box<dyn FnOnce(String) -> Vec<Value> + Send>;
+/// Which kinds each search finds, and the search.
+fn jobs() -> Vec<(&'static [&'static str], Job)> {
+    vec![
+        (&["hue", "wled", "nanoleaf", "ha", "plug"], Box::new(|me| named(&me, &NAMES))),
+        (&["govee"], Box::new(|me| govees(&me))),
+        (&["lifx"], Box::new(|me| ask(&me, 0, &[(crate::lamps::lifx_message(101, &[]), ALL, 56700)], |d, ip| one("lifx", ip, &crate::lamps::lifx_state(d)?.name)))),
+        (&["daikin"], Box::new(|me| ask(&me, 0, &[(b"DAIKIN_UDP/common/basic_info".to_vec(), ALL, 30050)], |d, ip| {
             let f = crate::air::fields(&String::from_utf8_lossy(d));
             (f.get("ret")? == "OK").then(|| one("daikin", ip, &crate::util::unescape(f.get("name").map_or("", |n| n))))?
-        })),
-        Box::new(move |me| ask(&me, 0, &[(br#"{"t":"scan"}"#.to_vec(), ALL, 7000)], |d, ip| serde_json::from_slice::<Value>(d).ok().filter(|v| v["pack"].is_string()).and_then(|_| one("gree", ip, "")))),
-        Box::new(|me| fans(&me)),
-    ];
-    let running: Vec<_> = jobs.into_iter().map(|job| { let me = me.clone(); let (tx, rx) = std::sync::mpsc::channel(); spawn(move || { let _ = tx.send(job(me)); }); rx }).collect();
+        }))),
+        (&["gree"], Box::new(|me| ask(&me, 0, &[(br#"{"t":"scan"}"#.to_vec(), ALL, 7000)], |d, ip| serde_json::from_slice::<Value>(d).ok().filter(|v| v["pack"].is_string()).and_then(|_| one("gree", ip, ""))))),
+        (&["blauberg"], Box::new(|me| fans(&me))),
+    ]
+}
+fn govees(me: &str) -> Vec<Value> {
+    ask(me, 4002, &[(crate::lamps::govee_message("scan", json!({ "account_topic": "reserve" })), "239.255.255.250", 4001)], |d, ip| {
+        let v: Value = serde_json::from_slice(d).ok()?;
+        let about = &v["msg"]["data"];
+        let mut found = (v["msg"]["cmd"] == "scan").then(|| one("govee", ip, about["sku"].as_str().unwrap_or("")))??;
+        found["number"] = about["device"].clone();
+        Some(found)
+    })
+}
+/// Govee lamps tell their maker's number only here: each address with its number.
+pub fn govee_numbers() -> Vec<(String, String)> {
+    let found = own_address().map_or_else(Vec::new, |me| govees(&me));
+    found.iter().filter_map(|f| Some((f["ip"].as_str()?.to_string(), f["number"].as_str()?.to_string()))).collect()
+}
+
+/// The addresses where this kind answers.
+pub fn find(brand: &str) -> Vec<String> {
+    let Some(me) = own_address() else { return Vec::new() };
+    let found = jobs().into_iter().filter(|(kinds, _)| kinds.contains(&brand)).flat_map(|(_, job)| job(me.clone()));
+    addresses(found.filter(|f| f["brand"] == brand).collect())
+}
+
+pub fn run() -> Vec<Value> {
+    let Some(me) = own_address() else { return Vec::new() };
+    let running: Vec<_> = jobs().into_iter().map(|(_, job)| { let me = me.clone(); let (tx, rx) = std::sync::mpsc::channel(); spawn(move || { let _ = tx.send(job(me)); }); rx }).collect();
     running.into_iter().filter_map(|r| r.recv_timeout(Duration::from_secs(6)).ok()).flatten().collect()
 }

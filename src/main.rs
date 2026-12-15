@@ -5,30 +5,41 @@
 //! KBSETUP_TEST=port runs a copy on another port that touches no devices, beside the one in use.
 #![windows_subsystem = "windows"]
 
+mod again;
 mod air;
 mod app;
+mod backup;
 mod color;
+mod devfile;
 mod devices;
+mod dtls;
 mod engine;
 mod fan;
 mod games;
 mod home;
 mod hue;
 mod lamps;
+mod learn;
 mod live;
 mod media;
 mod openrgb;
 mod picture;
+mod report;
+mod screen;
 mod search;
 mod server;
 mod sound;
 mod spotify;
 mod state;
 mod storage;
+mod sun;
+mod stream;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_net;
+#[cfg(test)]
+mod tests_devfile;
 mod update;
 mod util;
 mod web;
@@ -64,7 +75,9 @@ fn message(words: &str) {
 
 fn start_service(port: u16) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
-    let log = File::create(root().join("room-lights.log")).ok();
+    let log = root().join("room-lights.log");
+    let _ = std::fs::rename(&log, root().join("room-lights.old.log")); // what went wrong last time
+    let log = File::create(log).ok();
     let out = || log.as_ref().and_then(|f| f.try_clone().ok()).map_or_else(Stdio::null, Stdio::from);
     const ON_ITS_OWN: u32 = 0x0000_0008 | 0x0000_0200; // detached, and in a group of its own
     if Command::new(exe).arg("--serve").current_dir(root()).stdin(Stdio::null()).stdout(out()).stderr(out()).creation_flags(ON_ITS_OWN).spawn().is_err() { return false; }

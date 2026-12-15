@@ -1,5 +1,6 @@
 # Installs KB.Setup for the person signed in. Settings from before are kept. No administrator rights are needed.
 # With -Update and a version, KB.Setup runs this itself to replace its files, and gets the old ones back if that goes wrong.
+# The wizard (setup.iss) runs it with -Quiet: its answers come as parameters, and an error goes to -ErrorFile.
 # The other parameters are for testing: other folders, no question, and nothing started or changed in Windows.
 param(
     [string]$Target = (Join-Path $env:LOCALAPPDATA 'KB.Setup'),
@@ -8,16 +9,25 @@ param(
     [ValidateSet('ask', 'yes', 'no')][string]$OpenRgb = 'ask',
     [string]$Update,
     [int]$Port = 7817,
+    [string]$Away = '',          # pages to hide at first, such as "air,mouse"
+    [switch]$NoStartup,
+    [switch]$Desktop,
+    [switch]$Quiet,
+    [string]$ErrorFile = '',
     [switch]$FilesOnly
 )
 $ErrorActionPreference = 'Stop'
-trap { Write-Host "`nInstallation stopped: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
+trap {
+    if ($ErrorFile) { Set-Content $ErrorFile $_.Exception.Message -Encoding ASCII }
+    Write-Host "`nInstallation stopped: $($_.Exception.Message)" -ForegroundColor Red; exit 1
+}
 $exe = Join-Path $Target 'KB.Setup.exe'
 $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\KB.Setup'
 $files = @(Get-ChildItem $PSScriptRoot -Recurse -File | ForEach-Object { $_.FullName.Substring($PSScriptRoot.Length + 1) })
 
 # Only what runs from this folder: the program may also be installed somewhere else.
-function Get-Running { @(Get-Process 'KB.Setup' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) }
+# By the path Windows has for each process: a 32-bit PowerShell cannot read it from Get-Process for a 64-bit program.
+function Get-Running { @(Get-CimInstance Win32_Process -Filter "Name='KB.Setup.exe'" | Where-Object { $_.ExecutablePath -eq $exe } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }) }
 function Wait-Gone([int]$Quarters) { foreach ($round in 1..$Quarters) { if (-not (Get-Running)) { return $true }; Start-Sleep -Milliseconds 250 }; $false }
 function Stop-App {
     if (-not (Get-Running)) { return }
@@ -27,7 +37,14 @@ function Stop-App {
     Get-Running | Stop-Process -Force -ErrorAction SilentlyContinue
     if (-not (Wait-Gone 20)) { throw 'KB.Setup is still running. Close it and try again.' }
 }
-function Copy-App { foreach ($file in $files) { New-Item -ItemType Directory -Force (Split-Path "$Target\$file") | Out-Null; Copy-Item "$PSScriptRoot\$file" "$Target\$file" -Force } }
+# Each file is written beside the old one and then takes its place, so that a power cut never leaves half a program.
+function Copy-App {
+    foreach ($file in $files) {
+        New-Item -ItemType Directory -Force (Split-Path "$Target\$file") | Out-Null
+        Copy-Item "$PSScriptRoot\$file" "$Target\$file.new" -Force
+        Move-Item -LiteralPath "$Target\$file.new" "$Target\$file" -Force
+    }
+}
 function Set-About {
     [IO.File]::WriteAllLines("$Target\files.txt", [string[]]($files + 'files.txt'))   # what uninstall.ps1 takes away
     if ($FilesOnly) { return }
@@ -62,6 +79,7 @@ if ($Update) {
     } catch {
         $why = $_.Exception.Message
         try { Stop-App } catch { }
+        foreach ($file in $files) { Remove-Item -LiteralPath "$Target\$file.new" -ErrorAction SilentlyContinue }   # half a copy
         foreach ($file in $files) { if ($had -notcontains $file) { Remove-Item "$Target\$file" -ErrorAction SilentlyContinue } }
         foreach ($file in $had) { Copy-Item "$old\$file" "$Target\$file" -Force -ErrorAction SilentlyContinue }
         Set-Content "$work\error.txt" $why -Encoding UTF8
@@ -94,10 +112,18 @@ function New-Link([string]$File, [string]$Arguments) {
     $link.Save()
 }
 New-Link "$Programs\KB.Setup.lnk" ''
-New-Link "$Startup\KB.Setup.lnk" '--background'
+if ($NoStartup) { Remove-Item "$Startup\KB.Setup.lnk" -ErrorAction SilentlyContinue } else { New-Link "$Startup\KB.Setup.lnk" '--background' }
+if ($Desktop) { New-Link "$([Environment]::GetFolderPath('Desktop'))\KB.Setup.lnk" '' }
+
+# The pages that were not chosen stay hidden. Only for a new copy: one that is there keeps its own choice.
+$pages = @($Away -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -in 'lights', 'air', 'sound', 'games', 'mouse', 'storage' })
+if ($pages -and -not (Test-Path "$Target\config.json")) {
+    [IO.File]::WriteAllText("$Target\config.json", (@{ view = @{ away = $pages } } | ConvertTo-Json -Depth 4 -Compress))
+}
 
 if ($OpenRgb -eq 'yes') { Write-Host 'Getting OpenRGB...'; (Start-Process $exe '--get-openrgb' -PassThru).WaitForExit() }
 if ($FilesOnly) { Write-Host "Files are in $Target"; return }
+if ($Quiet) { return }   # the wizard offers to open it
 
 Write-Host 'Starting...'
 Start-Process $exe

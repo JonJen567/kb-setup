@@ -79,6 +79,212 @@ fn intensity_answers() {
 }
 
 #[test]
+fn a_time_that_was_slept_through() {
+    let at = |time: &str, days: Value| json!({ "enabled": true, "time": time, "days": days, "action": "off", "fade": 20 });
+    let state = json!({ "schedule": [at("22:40", json!([1])), at("23:50", json!([1])), at("00:10", json!([1]))] });
+    let found = |time: &str, day: i64, minutes: i64| state::missed(&state, time, day, minutes).first().map(|e| (e["time"].as_str().unwrap().to_string(), e["fade"].clone()));
+    assert_eq!(found("00:05", 2, 240), Some(("23:50".into(), json!(0))), "the newest, from the evening before, at once");
+    assert_eq!(found("23:00", 1, 240), Some(("22:40".into(), json!(0))));
+    assert_eq!(found("23:00", 1, 10), None, "that was before it slept");
+    assert_eq!(found("00:30", 2, 30), None, "00:10 is for Mondays");
+    assert_eq!(found("00:05", 0, 240), None);
+}
+
+#[test]
+fn the_schedule_follows_the_sun() {
+    let at = |id: &str, sun: &str, shift: i64| json!({ "id": id, "enabled": true, "time": "07:00", "days": [1], "action": "on", "fade": 0, "sun": sun, "shift": shift });
+    let mut list = vec![at("a", "up", 0), at("b", "down", -30), at("c", "down", 60), json!({ "id": "d", "enabled": true, "time": "15:11", "days": [1], "action": "off", "fade": 0 })];
+    let state = state::apply_patch(&state::defaults(), &json!({ "schedule": list })).unwrap();
+    let times = |sun| state::with_sun(&state, sun)["schedule"].as_array().unwrap().iter().map(|s| format!("{} {}", s["id"].as_str().unwrap(), s["time"].as_str().unwrap())).collect::<Vec<_>>();
+    assert_eq!(times(Some((554, 1400))), ["a 09:14", "b 22:50", "c 00:20", "d 15:11"]);
+    assert_eq!(times(None), ["d 15:11"], "no town yet");
+    assert_eq!(state::due_now(&state::with_sun(&state, Some((554, 912))), "09:14", 1).len(), 1);
+    assert_eq!(state["schedule"][0]["time"], "07:00", "what is saved stays as it was");
+    let late = state::with_sun(&state, Some((190, 1410)));
+    assert!(state::due_now(&late, "00:30", 1).is_empty(), "an hour after a late sunset on Monday is not early on Monday");
+    assert_eq!(state::due_now(&late, "00:30", 2)[0]["id"], "c", "but the night after it");
+    assert_eq!(times(Some((-10, 1450)))[..2], ["a 23:50", "b 23:40"], "a sun that rises before midnight, or sets after it");
+    assert_eq!(times(Some((720, 720))), ["b 11:30", "c 13:00", "d 15:11"], "where the sun stays down nothing happens at sunrise");
+    for (key, wrong) in [("sun", json!("noon")), ("shift", json!(121)), ("shift", json!(1.5))] { list[0] = at("a", "up", 0); list[0][key] = wrong; assert!(state::apply_patch(&state::defaults(), &json!({ "schedule": list })).is_err()); }
+}
+
+#[test]
+fn when_a_device_that_stores_its_colours_is_written_to() {
+    let still = |state: Value| engine::Engine::new(&state, Default::default());
+    assert!(still(json!({ "power": true, "effect": "static" })).still("keyboard"));
+    assert!(!still(json!({ "power": true, "effect": "blend" })).still("keyboard"), "it would never stop writing");
+    assert!(still(json!({ "power": false, "effect": "blend" })).still("keyboard"), "dark is held too");
+    assert!(still(json!({ "power": true, "effect": "blend", "devices": { "keyboard": { "on": false } } })).still("keyboard"));
+    assert!(still(json!({ "power": true, "effect": "blend", "devices": { "keyboard": { "color": "#ff0000" } } })).still("keyboard"));
+    let engine = still(json!({ "power": true, "effect": "static" }));
+    engine.dim_out(10);
+    assert_eq!(engine.fading(), "down");
+    engine.stop_dimming();
+    assert_eq!(engine.fading(), Value::Null, "taken back");
+    engine.start_ramp(true, 30);
+    engine.stop_dimming();
+    assert_eq!(engine.fading(), "up", "a sunrise is not a dimming");
+    assert!(!engine.still("keyboard"), "a sunrise is written once, at its end");
+    engine.set_away(true);
+    assert!(engine.still("keyboard"));
+}
+
+#[test]
+fn the_lights_show_a_timer() {
+    let engine = engine::Engine::new(&json!({ "power": true, "effect": "static" }), Default::default());
+    let near = |after: i64, want: f64| { let dim = engine.dim((crate::util::now() as i64 + after * 1000) as u64); assert!((dim - want).abs() < 0.02, "{dim} and not {want}"); };
+    engine.count(0, 60);
+    assert!(!engine.counting(), "nothing to take back");
+    engine.count(600, 600);
+    assert!(engine.counting() && !engine.still("keyboard"));
+    near(0, 1.0); near(300, 0.675); near(599, 0.35); near(601, 0.02); near(602, 1.0);
+    engine.set(true, |s| Ok(s.clone())).unwrap();
+    assert!(engine.counting(), "another colour does not stop it");
+    engine.count(150, 600); // paused, and started again
+    near(0, 0.5125);
+    engine.count(1200, 600); // more time
+    near(0, 1.0);
+    engine.start_ramp(true, 10);
+    near(60, 0.1 * 0.9675);
+    engine.set_away(true);
+    near(0, 0.0);
+    engine.set_away(false);
+    engine.settle(crate::util::now() + 1_200_500);
+    assert!(engine.counting(), "not before it has blinked");
+    engine.settle(crate::util::now() + 1_202_000);
+    assert!(!engine.counting() && engine.state()["power"] == true, "done, and the lights are on");
+    engine.count(60, 60);
+    engine.count(0, 60);
+    assert!(!engine.counting(), "taken back");
+}
+
+#[test]
+fn a_dimming_starts_where_the_light_is() {
+    let engine = engine::Engine::new(&json!({ "power": true, "effect": "static" }), Default::default());
+    let minute = 60_000;
+    let near = |at: u64, want: f64| { let dim = engine.dim(crate::util::now() + at); assert!((dim - want).abs() < 0.02, "{dim} and not {want}"); };
+    engine.start_ramp(true, 10);
+    near(minute, 0.1);
+    engine.dim_out(10); // the sunrise has only just begun
+    near(0, 0.0);
+    near(5 * minute, 0.0);
+    engine.stop_dimming();
+    near(0, 1.0);
+    engine.dim_out(10);
+    near(0, 1.0);
+    near(5 * minute, 0.5);
+    engine.dim_out(20);
+    near(0, 1.0);
+    near(10 * minute, 0.5);
+}
+
+#[test]
+fn adding_something_never_waits_for_itself() {
+    let list = std::sync::Arc::new(std::sync::Mutex::new(vec![json!({ "id": "plug-1", "brand": "plug", "name": "Old" })]));
+    let (tell, told) = std::sync::mpsc::channel();
+    let other = list.clone();
+    std::thread::spawn(move || {
+        let spec = crate::app::known(&other, json!({ "id": "plug-1", "brand": "plug", "name": "New" }));
+        crate::app::keep(&other, spec);
+        let _ = tell.send(());
+    });
+    assert!(told.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "the list is locked for good");
+    assert_eq!(*list.lock().unwrap(), [json!({ "id": "plug-1", "brand": "plug", "name": "New" })]);
+}
+
+#[test]
+fn a_plugged_in_device_keeps_the_name_it_was_given() {
+    struct Still;
+    impl engine::Device for Still {
+        fn connect(&mut self) -> crate::util::Res<()> { Err("not here".into()) }
+        fn send(&mut self, _: &[color::Rgb]) -> crate::util::Res<()> { Ok(()) }
+    }
+    let engine = engine::Engine::new(&state::defaults(), Default::default());
+    let info = || std::sync::Arc::new(std::sync::Mutex::new(engine::Info::new("keyboard", "G815", vec![0.0, 1.0], 50, 0)));
+    engine.add(info(), Box::new(Still));
+    let shown = || engine.snapshot(&["keyboard".into()])[0]["name"].clone();
+    assert_eq!(shown(), "G815");
+    engine.call("keyboard", "Big keyboard");
+    engine.call("nobody", "X");
+    assert_eq!(shown(), "Big keyboard");
+    assert_eq!(engine.names(), json!({ "keyboard": "Big keyboard" }), "only what is there gets a name");
+    engine.remember_names(&json!({ "keyboard": "Desk", "a": "", "b": 5, "c": "x".repeat(41) }));
+    assert_eq!((shown(), engine.names().as_object().unwrap().len()), (json!("Desk"), 1));
+    engine.forget_name("keyboard");
+    assert_eq!(shown(), "G815");
+    engine.call("keyboard", "Desk");
+    engine.call("keyboard", "G815");
+    assert_eq!((shown(), engine.names()), (json!("G815"), json!({})), "its own name is not kept as one that was chosen");
+    engine.stop();
+}
+
+/// config.json can be changed by hand, or come from another version. Nothing in it may stop the lights or the timers.
+#[test]
+fn settings_of_the_wrong_kind_stop_nothing() {
+    fn roll(dice: &mut u64) -> u64 { *dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); *dice >> 33 }
+    fn odd(dice: &mut u64, deep: u32) -> Value {
+        match roll(dice) % if deep > 2 { 9 } else { 12 } {
+            0 => Value::Null, 1 => true.into(), 2 => (-1).into(), 3 => i64::MAX.into(), 4 => 0.5.into(), 5 => "".into(), 6 => "Nonsense".into(), 7 => "#12".into(), 8 => "\u{e6}".repeat(300).into(),
+            9 => (0..4).map(|_| odd(dice, deep + 1)).collect(),
+            10 => json!({ "id": odd(dice, deep + 1), "look": odd(dice, deep + 1), "x": odd(dice, deep + 1) }),
+            _ => json!({ "keyboard": odd(dice, deep + 1), "devices/keyboard": odd(dice, deep + 1) }),
+        }
+    }
+    fn spoil(v: &Value, dice: &mut u64) -> Value {
+        if roll(dice) % 5 == 0 { return odd(dice, 0); }
+        match v {
+            Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), spoil(x, dice))).collect()),
+            Value::Array(a) => a.iter().map(|x| spoil(x, dice)).collect(),
+            other => other.clone(),
+        }
+    }
+    let look = json!({ "color": "#ff7a2f", "brightness": 50, "effect": "movie", "speed": 40, "palette": ["#ff5a1f", "#ff2d6b"] });
+    let mut good = state::defaults();
+    good["groups"] = json!([{ "id": "g1", "name": "Desk", "lights": ["devices/keyboard"], "look": look }]);
+    good["places"] = json!({ "devices/keyboard": { "x": 0.5, "y": 0.7, "w": 0.2, "turn": 90 } });
+    good["devices"] = json!({ "keyboard": { "on": true, "color": "#ff0000", "effect": "wave" } });
+    good["scenes"] = json!([{ "id": "own-1", "name": "E", "look": look, "devices": { "keyboard": look }, "hue": {} }]);
+    good["schedule"] = json!([{ "id": "t1", "enabled": true, "time": "07:00", "days": [1, 2], "action": "on", "fade": 10, "sun": "up", "shift": 30 }]);
+    assert_eq!(state::from_saved(&good), good, "nothing that is right is changed");
+    assert_eq!(state::from_saved(&json!({ "brightness": "much", "devices": { "a": 5 }, "groups": [null], "scenes": {}, "scene": "ocean" }))["scene"], "ocean");
+    let (mut dice, live) = (7, color::Live::default());
+    for _ in 0..1500 {
+        let state = state::from_saved(&spoil(&good, &mut dice));
+        for effect in color::EFFECTS {
+            let mut state = state.clone();
+            if roll(&mut dice) % 2 == 0 { state["effect"] = effect.into(); }
+            assert_eq!(engine::frame(&state, &engine::Info::new("keyboard", "K", vec![0.0, 0.5, 1.0], 50, 0), 12.3, &live, 1.0).len(), 3);
+        }
+        state::live_needs(&state, &["keyboard".into()]);
+        state::inherit(&state, "keyboard", "keyboard-1");
+        let _ = (state::apply_scene(&state, "own-1"), state::apply_scene(&state, "ocean"), state::apply_patch(&state, &json!({ "brightness": 40, "devices": { "keyboard": { "on": true }, "mouse": { "on": true } }, "places": { "devices/mouse": { "x": 0.1, "y": 0.2 } } })));
+        for timers in [state::with_sun(&state, Some((400, 1200))), state::with_sun(&state, None)] { state::due_now(&timers, "07:00", 1); state::missed(&timers, "07:05", 1, 10); }
+    }
+}
+
+#[test]
+fn there_is_an_end_to_how_many_lights_are_remembered() {
+    let many = |n: usize| json!({ "devices": (0..n).map(|i| (format!("wled-{i}"), json!({ "on": false }))).collect::<serde_json::Map<_, _>>() });
+    let full = state::apply_patch(&state::defaults(), &many(300)).unwrap();
+    assert!(state::apply_patch(&full, &many(300)).is_ok(), "the ones there are can be changed");
+    assert!(state::apply_patch(&full, &many(301)).is_err());
+    // Nor does a scene from somebody else bring more, by itself or together with the lights there are.
+    let scene = |n: usize| json!({ "scenes": [{ "id": "own-1", "name": "A", "look": { "color": "#112233", "brightness": 50, "effect": "movie", "speed": 40, "palette": ["#112233", "#445566"] }, "devices": (0..n).map(|i| (format!("else-{i}"), json!({ "on": false }))).collect::<serde_json::Map<_, _>>(), "hue": {} }] });
+    assert!(state::apply_patch(&state::defaults(), &scene(301)).is_err());
+    let with = state::apply_patch(&full, &scene(300)).unwrap();
+    let shown = state::apply_scene(&with, "own-1").unwrap();
+    assert_eq!(shown["devices"].as_object().unwrap().len(), full["devices"].as_object().unwrap().len().max(300));
+    assert!(full["devices"].as_object().unwrap().keys().all(|id| shown["devices"][id].is_object()), "the ones here stay");
+}
+
+#[test]
+fn lists_have_room_for_fifty() {
+    let groups = |n: usize| json!({ "groups": (0..n).map(|i| json!({ "id": format!("g{i}"), "name": "A", "lights": [] })).collect::<Vec<_>>() });
+    assert!(state::apply_patch(&state::defaults(), &groups(50)).is_ok());
+    assert_eq!(state::apply_patch(&state::defaults(), &groups(51)).unwrap_err(), "There is room for 50 groups");
+}
+
+#[test]
 fn places_on_the_map() {
     for c in cases("map") {
         let positions: Vec<f64> = c["positions"].as_array().unwrap().iter().map(num).collect();
@@ -93,7 +299,8 @@ fn places_on_the_map() {
     let moved = put(&state, json!({ "x": 0.2, "y": 1, "turn": 90, "other": 1 })).unwrap();
     assert_eq!(moved["places"], json!({ "hue/a": { "x": 0.2, "y": 1, "turn": 90 } }));
     assert_eq!(put(&moved, Value::Null).unwrap()["places"], json!({}));
-    for wrong in [json!({ "x": 2, "y": 0 }), json!({ "x": 0.5 }), json!({ "x": 0, "y": 0, "turn": 400 }), json!(3)] { assert!(put(&state, wrong).is_err()); }
+    assert!(put(&state, json!({ "x": -0.6, "y": 2.2, "width": 2 })).is_ok(), "behind the one who sits there");
+    for wrong in [json!({ "x": 2.5, "y": 0 }), json!({ "x": 0, "y": -2 }), json!({ "x": 0.5 }), json!({ "x": 0, "y": 0, "turn": 400 }), json!(3)] { assert!(put(&state, wrong).is_err()); }
     assert!(state::apply_patch(&state, &json!({ "places": { "keyboard": { "x": 0, "y": 0 } } })).is_err());
     assert!(state::apply_patch(&state, &json!({ "places": [] })).is_err() && state::apply_patch(&state, &json!({ "flow": "round" })).is_err());
     let kept = state::apply_patch(&json!({ "scene": "ocean", "devices": {}, "hue": {} }), &json!({ "flow": "out", "places": {} })).unwrap();
@@ -146,6 +353,36 @@ fn settings() {
         check(json!({ "screen": n.screen, "audio": n.audio, "idle": n.idle, "keys": n.keys }), &c["want"], 0.0);
     }
     for c in cases("due") { check(state::due_now(&c["state"], c["time"].as_str().unwrap(), c["day"].as_i64().unwrap()).into(), &c["want"], 0.0); }
+}
+
+/// What a keyboard answers about the keys it has: three parts, with the bits from the third byte on.
+fn told(keys: &[u8]) -> Vec<Vec<u8>> {
+    (0..3).map(|part| {
+        let mut answer = vec![0u8; 16];
+        for id in keys { let (byte, bit) = (*id as usize / 8, id % 8); if byte / 14 == part { answer[2 + byte % 14] |= 1 << bit; } }
+        answer
+    }).collect()
+}
+
+#[test]
+fn other_logitech_keyboards() {
+    let full = devices::key_columns();
+    let every: Vec<u8> = full.concat();
+    let (columns, places) = devices::columns_of(&told(&every)).unwrap();
+    assert_eq!((&columns, &places), (&full, &devices::Keyboard::info().positions), "one with every key is as before");
+    let pad = [80, 81, 82, 83, 92, 93, 94, 84, 89, 90, 91, 86, 87, 88, 85, 95, 96, 158, 155, 157, 156];
+    let g = [180, 181, 182, 183, 184, 210];
+    let small: Vec<u8> = every.iter().copied().filter(|id| !pad.contains(id) && !g.contains(id)).collect();
+    let (columns, places) = devices::columns_of(&told(&[&small[..], &[200]].concat())).unwrap();
+    assert_eq!(columns.len(), places.len());
+    assert!(places[0] > 0.1 && *places.last().unwrap() < 0.52, "without G keys and a number pad: {places:?}");
+    assert!(places.windows(2).all(|w| w[0] < w[1]));
+    let mut all = columns.concat();
+    all.sort();
+    let mut want = [&small[..], &[200]].concat();
+    want.sort();
+    assert_eq!(all, want, "each key once, also one that nobody knows, and none that it lacks");
+    assert!(devices::columns_of(&told(&[1, 2, 3])).is_none() && devices::columns_of(&[]).is_none() && devices::columns_of(&[vec![], vec![1]]).is_none(), "no sense in it");
 }
 
 #[test]
@@ -296,6 +533,62 @@ fn controller(kind: u32, name: &str, zones: &[(&str, u32)], flags: u32) -> Vec<u
 }
 
 #[test]
+fn connectors_tell_how_much_room_they_have() {
+    // The invented controllers have room for 60 on each part.
+    let board = |kind| openrgb::connectors(2, &openrgb::parse(&controller(kind, "Board", &[("Header", 0), ("Header", 9), ("", 0), ("Board logo", 1)], 32), 3).unwrap());
+    let found = board(0);
+    assert_eq!(found.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Header 1 \u{b7} Board", "Header 2 \u{b7} Board", "Part 3 \u{b7} Board", "Board logo"]);
+    assert_eq!(found.iter().map(|c| (c.count, c.least, c.most)).collect::<Vec<_>>(), [(0, 0, 60), (9, 0, 60), (0, 0, 60), (1, 0, 60)]);
+    assert_eq!((found[0].id.as_str(), found[1].id.as_str()), ("board-s1-2-0", "board-s1-2-1"));
+    assert_eq!(board(5), []); // the keys of a keyboard are its own matter
+}
+
+/// A controller with nothing on it: no light, until someone says how many there are.
+#[test]
+fn an_empty_connector_gets_its_lights() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let (count, orders) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    let (held, heard) = (count.clone(), orders.clone());
+    util::spawn(move || {
+        let (mut s, _) = server.accept().unwrap();
+        loop {
+            let mut head = [0u8; 16];
+            if s.read_exact(&mut head).is_err() { return; }
+            let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            let mut data = vec![0u8; word(&head, 12) as usize];
+            s.read_exact(&mut data).unwrap();
+            if word(&head, 8) == 1000 { assert_eq!((word(&head, 4), word(&data, 0), data.len()), (0, 1, 8)); held.store(word(&data, 4), Ordering::SeqCst); heard.fetch_add(1, Ordering::SeqCst); }
+            let reply = match word(&head, 8) { 40 => vec![3, 0, 0, 0], 0 => vec![1, 0, 0, 0], 1 => controller(0, "Board", &[("Header", 0), ("Header", held.load(Ordering::SeqCst))], 32), _ => continue };
+            s.write_all(&openrgb::packet(word(&head, 4), word(&head, 8), &reply)).unwrap();
+        }
+    });
+    let engine = engine::Engine::new(&json!({ "effect": "static", "color": "#ff0000", "brightness": 100 }), Arc::default());
+    let (adding, dropping) = (engine.clone(), engine.clone());
+    let rgb = Arc::new(openrgb::OpenRgb::new(Box::new(move |i, d| adding.add(i, d)), Box::new(move |id| dropping.remove(id)), port));
+    assert!(rgb.resize("board-s1-0-1", 5).is_err(), "not connected yet");
+    let running = rgb.clone();
+    util::spawn(move || running.run());
+    let wait = |why: &str, what: &dyn Fn() -> bool| { for _ in 0..500 { if what() { return; } util::sleep(20); } panic!("waited too long: {why}"); };
+    wait("the connectors", &|| rgb.snapshot()["connectors"].as_array().unwrap().len() == 2);
+    assert_eq!((rgb.count(), rgb.useful()), (0, true), "no light yet, but worth keeping");
+    assert_eq!(rgb.snapshot()["connectors"][1], json!({ "id": "board-s1-0-1", "name": "Header 2 \u{b7} Board", "count": 0, "least": 0, "most": 60 }));
+    for wrong in [61, u64::MAX] { assert!(rgb.resize("board-s1-0-1", wrong).is_err()); }
+    assert!(rgb.resize("board-s1-1-1", 5).is_err(), "another device");
+    assert_eq!(orders.load(Ordering::SeqCst), 0);
+    wait("an order", &|| rgb.resize("board-s1-0-1", 5).is_ok());
+    wait("the new light", &|| rgb.count() == 1);
+    assert_eq!((count.load(Ordering::SeqCst), engine.ids()), (5, vec!["rgb-board-s1".to_string()]));
+    assert_eq!(util::lock(&engine.entries()[0].info).positions.len(), 5);
+    assert_eq!(rgb.snapshot()["connectors"][1]["count"], 5);
+    engine.stop();
+    rgb.stop();
+}
+
+#[test]
 fn fans_and_strips_become_lights_of_their_own() {
     let split = |kind, zones: &[(&str, u32)], flags| {
         let d = openrgb::parse(&controller(kind, "Hub", zones, flags), 3).unwrap();
@@ -386,11 +679,86 @@ fn view_keeps_only_what_fits() {
     assert_eq!(crate::server::view_of(&json!(null)), json!({}));
     // The window wears the colour the page has in each theme.
     let css = include_str!("../public/style.css");
-    for name in ["Midnight", "Black", "Graphite", "Ocean", "Forest", "Plum", "Ember", "Frost", "Sand", "Synthwave", "Neon", "Aurora", "Sunset", "Galaxy", "Matrix", "Crimson", "Royal", "Arctic", "Coffee", "Onyx", "Pearl", "Sakura", "Mint", "Lavender"] {
+    for name in ["Midnight", "Black", "Graphite", "Ocean", "Forest", "Plum", "Ember", "Frost", "Sand", "Synthwave", "Neon", "Aurora", "Sunset", "Galaxy", "Matrix", "Crimson", "Royal", "Arctic", "Coffee", "Onyx", "Pearl", "Sakura", "Mint", "Lavender", "Lagoon", "Dusk", "Storm", "Venom", "Peach", "Paper"] {
         let start = css.find(&format!("[data-theme={name}] {{ --bg: #")).expect(name);
         let hex = css[start..].split('#').nth(1).unwrap().split(';').next().unwrap();
         let full: String = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect() } else { hex.into() };
         let want = [0, 2, 4].map(|i| u8::from_str_radix(&full[i..i + 2], 16).unwrap());
         assert_eq!(crate::server::theme(&json!({ "theme": name })).0, want, "{name}");
     }
+}
+
+#[test]
+fn battery_warns_once_when_low() {
+    use crate::engine::low_battery;
+    assert!(low_battery(15, false, false));
+    assert!(!low_battery(16, false, false));
+    assert!(!low_battery(10, true, false), "not while charging");
+    assert!(!low_battery(10, false, true), "only once");
+    assert!(!low_battery(-1, false, false), "an unknown level");
+}
+
+/// Many programs leave out their name or the languages they have it in.
+#[test]
+fn a_program_without_a_name_is_no_trouble() {
+    let folder = crate::win::system_folder().unwrap();
+    let files: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path().display().to_string()).filter(|f| f.ends_with(".exe")).collect();
+    let named = files.iter().filter(|f| crate::win::description(f).is_some_and(|name| !name.contains('\0'))).count();
+    assert!(named > 100 && named < files.len(), "{named} of {}", files.len());
+}
+
+#[test]
+fn the_report_tells_nothing_about_who_asks() {
+    use crate::report;
+    let names = ["Annas rom", "Kjøkken \"oppe\"", "TV", "Bestemors lampe 2", "寝室", "C:\\lampe", "Ola 192.168.1.20", "İSTANBUL", "Überlampe", "x", "a-b", "🙂 lampe", "Stue/gang", "lampe: bad", "%s {} \\", "Windows", "[name]"];
+    let settings = json!({
+        "hue": { "key": "Qm3xT9vLkP0aZs8dFg7hJ2", "ip": "192.168.1.77", "stream": "ABCDEF0123456789ABCDEF0123456789", "brand": "hue" },
+        "lamps": names.iter().enumerate().map(|(i, n)| json!({ "id": format!("wled-{i}"), "name": n, "ip": format!("10.0.0.{i}"), "brand": "wled" })).collect::<Vec<_>>(),
+        "home": { "url": "http://annas-hus.local:8123", "token": "eyJhbGciOi.J9.kkk" }, "place": { "name": "Bodø, Nordland", "latitude": 67.28 },
+        "games": { "types": { "Hemmelig spill": "story" }, "seen": { "C:/Spill/hemmelig.exe": 1 }, "modes": {} }, "spotify": { "clientId": "0123456789abcdef0123456789abcdef", "refresh": "hemmelignokkel" },
+    });
+    let own = ["anna".to_string(), "ANNAS-PC".to_string()];
+    let private = report::private(&[&settings], &own);
+    let count = |text: &str, word: &str| text.to_lowercase().matches(&word.to_lowercase()).count();
+    // As the log has them: in quotes, bare, at the ends, beside signs, and in other letters.
+    for name in names.iter().filter(|n| !["x", "Windows", "[name]"].contains(n)) {
+        for line in [format!("{}: no answer", json!(name)), format!("{name}: no answer"), format!("no answer from {name}"), format!("({name}) gone"), format!("{} gone", name.to_uppercase()), format!("{name}")] {
+            let clean = report::clean(&line, &private);
+            assert_eq!(count(&clean, name), 0, "{line} became {clean}");
+            for part in ["anna", "kjøkken", "oppe", "bestemor", "寝", "lampe", "ola", "192.168", "istanbul", "stue"] { assert_eq!(count(&clean, part), 0, "{line} became {clean}"); }
+        }
+    }
+    // A lamp that was removed since is in no list.
+    assert_eq!(report::clean("\"Gamle Olgas lampe\": no answer", &[]), "[name]: no answer");
+    assert_eq!(report::clean("\"never closed Olga", &[]), "[name]");
+    for (line, wanted) in [
+        ("connect to 192.168.1.20:80 failed", "connect to [address at home] failed"), ("fe80::1c2b:aaff:fe12:3456%12 is silent", "[address at home] is silent"), ("AA:BB:CC:DD:EE:FF left", "[address at home] left"), ("aa-bb-cc-dd-ee-ff left", "[address at home] left"),
+        ("http://annas-hus.local:8123/api refused", "[link] refused"), ("annas-hus.local:8123 refused", "[address at home] refused"), ("mail anna@example.com now", "mail [name] now"), ("key Zq8vLkP0aZs8dFg7hJ2mmm bad", "key [key] bad"),
+        (r"cannot read C:\\Users\\Anna Berg\\lys.json: denied", "cannot read [folder]"), (r"cannot read \\\\annas\\felles\\a b", "cannot read [folder]"), ("Device file not used: olgas: tastatur.json: no colour", "Device file not used: [name].json: no colour"),
+        ("12:30:05 The Hue Bridge has a new address", "12:30:05 The Hue Bridge has a new address"), ("Screen colours stopped: Access is denied. (os error 5)", "Screen colours stopped: Access is denied. (os error 5)"), ("version 1.4.3 is out", "version 1.4.3 is out"),
+    ] { assert_eq!(report::clean(line, &[]), wanted); }
+    // The whole text, with a made-up word in every field there is.
+    let facts = json!({ "version": "1.4.4", "windows": "11 25H2 (26200.1)", "language": "nb-NO", "pc": { "screens": [[2560, 1440]], "laptop": false, "name": "ANNAS-PC" },
+        "devices": [{ "what": "lamp", "from": "wled", "status": "searching", "detail": "Annas rom at 10.0.0.3 is silent", "name": "Annas rom" }, { "what": "Kjøkken", "from": "kjøkken", "status": "connected", "detail": "" }],
+        "state": { "power": true, "effect": "static", "brightness": 70, "scene": "Annas kveld" }, "scenes": 2, "groups": 0, "times": 1, "gameMode": true, "gameNow": false,
+        "openrgb": {}, "hue": { "paired": true, "quick": false, "lamps": 3, "error": "192.168.1.77 refused Qm3xT9vLkP0aZs8dFg7hJ2", "key": "Qm3xT9vLkP0aZs8dFg7hJ2" }, "home": true, "spotify": { "connected": false, "error": null }, "helper": null, "update": "annas-hus.local is silent" });
+    let long = format!("{} Annas rom", "y".repeat(293));
+    let text = report::write(&facts, &[("Now", &long), ("Before", "")], &private);
+    for part in ["anna", "kjøkken", "192.168", "10.0.0", "Qm3x", "kveld"] { assert_eq!(count(&text, part), 0, "{part} in\n{text}"); }
+    assert!(text.contains("KB.Setup 1.4.4 on Windows 11 25H2 (26200.1), language nb-NO") && text.contains("- lamp 1, wled: searching: [name] at [name] is silent") && text.contains("2560 x 1440"), "{text}");
+    // Names made of anything, in lines made of anything. The middle of each is a word that must not come out.
+    let mut seed = 20261215u64;
+    let mut next = |most: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % most };
+    let odd = ["\"", "\\", "“", "”", " ", "  ", ":", "/", "C:\\", "http://", "@", ".", "192.168.0.", "ø", "寝", "🙂", "'", "[", "]", "[name]", "-", "é", "e\u{301}", "7", "\t", ".json", "Device file not used: ", "ß", "İ"];
+    for _ in 0..20_000 {
+        let mut part = |most: usize| (0..next(most)).map(|_| odd[next(odd.len())]).collect::<String>();
+        let name = format!("{}qzvxk{}", part(4), part(4));
+        let line = match part(3).len() % 3 { 0 => format!("{}{}: {}", part(3), json!(name), part(3)), 1 => format!("{} {name} {}", part(3), part(3)), _ => format!("{name}: {}", part(3)) };
+        let private = report::private(&[&json!({ "lamps": [{ "name": name }] })], &[]);
+        let clean = report::clean(&line, &private);
+        assert!(!clean.contains("qzvxk"), "{name:?} in {line:?} became {clean:?}");
+    }
+    assert_eq!(report::end_of(b"first Annas\nsecond\nthird", 18), "second\nthird");
+    assert_eq!(report::end_of("ø\nå".as_bytes(), 4), "å");
+    assert_eq!(report::end_of(b"all", 18), "all");
 }

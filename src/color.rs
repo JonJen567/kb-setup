@@ -111,7 +111,8 @@ pub fn color_at(look: &Look, x: f64, t: f64, live: &Live) -> Rgb {
 /// The ways an effect can move over the map of the room.
 pub const FLOWS: [&str; 5] = ["right", "left", "up", "down", "out"];
 
-/// Where one point of a light is. On the map 0,0 is far to the left and 1,1 near to the right, and it is twice as wide as deep.
+/// Where one point of a light is. From 0,0, far to the left, to 1,1, near to the right, is the desk, twice as wide as deep.
+/// The one who uses it sits at 0.5,1, and the rest of the room lies around that.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spot { pub own: f64, pub x: f64, pub y: f64 } // own: its place on the device as standard, which never changes
 
@@ -141,10 +142,15 @@ pub fn along(flow: &str, s: &Spot) -> f64 {
     }
 }
 
-/// Colour of one spot. The screen's colours always lie from left to right, and a candle flickers on its own wherever it stands.
+/// Colour of one spot. The screen's colours always lie from left to right, with the nearest edge for what stands beside the
+/// desk and a calm mix of all for what stands behind the one who sits there. A candle flickers on its own wherever it stands.
 pub fn color_on_map(look: &Look, spot: &Spot, flow: &str, t: f64, live: &Live) -> Rgb {
     let x = match look.effect.as_str() { "candle" => spot.own, "screen" | "movie" => spot.x, _ => along(flow, spot) };
-    color_at(look, x, t, live)
+    let color = color_at(look, x, t, live);
+    let behind = if ["screen", "movie"].contains(&look.effect.as_str()) { (spot.y - 1.0).clamp(0.0, 1.0) } else { 0.0 };
+    if behind == 0.0 { return color; }
+    let all: [Rgb; 5] = std::array::from_fn(|i| color_at(look, i as f64 / 4.0, t, live));
+    mix(color, std::array::from_fn(|c| all.iter().map(|one| one[c]).sum::<f64>() / 5.0), behind)
 }
 
 /// Screen averages come out dull and dark: lift the colour away from grey and brighten it.
