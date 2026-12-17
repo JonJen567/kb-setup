@@ -47,7 +47,7 @@ It needs 64-bit Windows 11 and no administrator rights. Windows 10 may work, but
 
 Fans and strips on the same controller each become a light of their own when OpenRGB knows them apart. A switch on the Setup page makes them one light again. The OpenRGB that KB.Setup starts has no administrator rights and reaches what is connected by USB. Memory, graphics cards and many motherboards show up when you start OpenRGB yourself as administrator.
 
-If iCUE, Synapse, G HUB, Armoury Crate or NGENUITY also controls the lights, close it. Two programs at once fight over them. The same goes for a HyperX keyboard and an OpenRGB that you started yourself: OpenRGB then keeps the keyboard. Close it, or switch the keyboard off under its supported devices, and KB.Setup lights it by itself.
+If iCUE, Synapse, G HUB, Armoury Crate or NGENUITY also controls the lights, close it. Two programs at once fight over them. The same goes for a HyperX keyboard and an OpenRGB that you started yourself: OpenRGB then keeps the keyboard. Close it, or switch the keyboard off under its supported devices, and KB.Setup lights it by itself. If it stays dark after that, choose Learn it under Setup, Add a keyboard or mouse: KB.Setup then copies what NGENUITY sends.
 
 ## Privacy
 

@@ -112,6 +112,12 @@ pub fn write(facts: &Value, logs: &[(&str, &str)], private: &[String]) -> String
     }
     if counts.is_empty() { lines.push("- none".into()); }
     lines.push(String::new());
+    lines.push("Keyboards and mice on USB".into());
+    let usb = facts["usb"].as_array().map_or(&[][..], Vec::as_slice);
+    let figures = |v: &Value| match v.as_str() { Some("") => "none", Some(s) if s.chars().all(|c| c.is_ascii_hexdigit() || " .-".contains(c)) => s, _ => "unknown" }.to_string();
+    for d in usb { lines.push(format!("- {} {}, version {}, parts {}, its maker's own {}, run by {}", plain(&d["kind"]), figures(&d["usb"]), figures(&d["version"]), figures(&d["parts"]), figures(&d["own"]), plain(&d["by"]))); }
+    if usb.is_empty() { lines.push("- none".into()); }
+    lines.push(String::new());
     lines.push("In use".into());
     let s = &facts["state"];
     lines.push(format!("- Lights on: {}, effect: {}, brightness: {} %", yes(&s["power"]), plain(&s["effect"]), s["brightness"].as_i64().unwrap_or(0)));

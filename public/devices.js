@@ -27,7 +27,8 @@ function drawOthers() {
   othersShape = shape;
   const { unknown, files, learn } = others;
   // The card is always there, so that it can be found before anything is missing.
-  $('othersNote').textContent = unknown.length ? 'KB.Setup cannot use these yet. Get support if someone has made it, or let KB.Setup learn it from the maker’s own program.'
+  $('othersNote').textContent = unknown.some((u) => !u.known) ? 'KB.Setup cannot use these yet. Get support if someone has made it, or let KB.Setup learn it from the maker’s own program.'
+    : unknown.length ? 'KB.Setup can light this one already. If it stays dark, let KB.Setup learn it from the maker’s own program.'
     : 'Nothing to add now. A keyboard or mouse with lights of its own that KB.Setup does not know comes up here when you connect it.';
   $('othersNote').hidden = $('notHere').hidden = learn.phase !== 'idle';
   const list = $('others');
@@ -43,10 +44,10 @@ function drawOthers() {
     const ids = { vid: u.vid, pid: u.pid, name: u.name };
     const learnButtons = !learn.usbpcap ? [el('button', { type: 'button', className: 'small', textContent: 'Learn it', onclick: () => needUsbpcap() })]
       : u.kind === 'mouse' ? [button('Learn lights', { do: 'start', what: 'lights' }), button('Learn DPI', { do: 'start', what: 'dpi' })]
-        : [button('Learn it', { do: 'start', what: 'lights' })];
+        : [button('Learn it', { do: 'start', what: 'lights', ...(u.known && { vid: u.vid, pid: u.pid }) })];
     list.append(el('div', { className: 'row' }, icon(u.kind), el('div', { className: 'name' }, `${u.maker && !u.name.startsWith(u.maker) ? `${u.maker} ` : ''}${u.name}`,
-      el('small', { textContent: u.offer ? 'Support is ready to download' : `No support yet · ${u.vid}:${u.pid}` })),
-    ...(u.offer ? [button('Get support', { do: 'get', ...ids }, true)] : [...learnButtons, button('Ask for it', { do: 'ask', ...ids })])));
+      el('small', { textContent: u.known ? `Only if it stays dark · ${u.vid}:${u.pid}` : u.offer ? 'Support is ready to download' : `No support yet · ${u.vid}:${u.pid}` })),
+    ...(u.offer ? [button('Get support', { do: 'get', ...ids }, !u.known)] : [...learnButtons, button('Ask for it', { do: 'ask', ...ids })])));
   }
   for (const f of files) {
     const what = [f.lights > 1 ? `${f.lights} lights` : f.lights ? 'Light' : '', f.dpi ? 'DPI' : '', f.lights > 1 && f.kind === 'keyboard' ? `${f.mapped} keys placed` : ''].filter(Boolean).join(', ');

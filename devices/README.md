@@ -2,7 +2,7 @@
 
 Files that teach KB.Setup a keyboard, mouse or other light it has no driver for. KB.Setup offers the one that fits when such a device is plugged in.
 
-**Made one?** In KB.Setup, go to Setup, Devices without support, and choose Learn it. When it works, open the folder from the same card and send the file in a new issue with "Ask for it". It is checked, then added here.
+**Made one?** In KB.Setup, go to Setup, Add a keyboard or mouse, and choose Learn it. When it works, open the folder from the same card and send the file in a new issue with "Ask for it". It is checked, then added here.
 
 **Writing one by hand** is possible too. A message is the kind (`feature` or `output`) and its bytes in hex, with these parts filled in when it is sent:
 
@@ -14,7 +14,7 @@ Files that teach KB.Setup a keyboard, mouse or other light it has no driver for.
 | `{sum:1}`, `{neg:1}`, `{xor:1}` | a checksum of the bytes from byte 1 up to here: their sum, 256 minus it, or all xor-ed |
 | `00*20` | the same byte 20 times |
 
-The first byte is the report id, 0 for a device without them. `"stored": true` says the device keeps each colour in its own memory, which wears out: then KB.Setup sends only colours that stay the same for a few seconds.
+The first byte is the report id, 0 for a device without them. `"stored": true` says the device keeps each colour in its own memory, which wears out: then KB.Setup sends only colours that stay the same for a few seconds. `"again": 50` is for a device that goes back to its own effect when nothing comes: the same colours are sent again after so many milliseconds. Without it, that is 3000.
 
 ```json
 {

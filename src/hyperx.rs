@@ -5,7 +5,7 @@
 //! Two programs at once would flicker. The OpenRGB that KB.Setup starts is therefore told to leave them alone (`in_openrgb`), and a
 //! keyboard that another OpenRGB on this PC has is left to that one (`ours`).
 use crate::color::{round, Rgb};
-use crate::devfile::{build, send_to, Kind, Message, Part};
+use crate::devfile::{self, build, id_of, send_to, Kind, Message, Part};
 use crate::devices::{self, column_place, key_column, LAST};
 use crate::engine::{Device, Engine, Info};
 use crate::util::{lock, sleep, Res};
@@ -182,22 +182,21 @@ static REFUSED: Mutex<Vec<(u16, u16)>> = Mutex::new(Vec::new());
 static MINE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const TRIES: u8 = 3;
 
-pub fn model(vid: u16, pid: u16) -> Option<&'static Model> {
-    if lock(&REFUSED).contains(&(vid, pid)) { return None; }
-    MODELS.iter().find(|m| m.ids.contains(&(vid, pid)))
-}
+pub fn known(vid: u16, pid: u16) -> Option<&'static Model> { MODELS.iter().find(|m| m.ids.contains(&(vid, pid))) }
+/// The same, but none for one that did not take what it was sent.
+pub fn model(vid: u16, pid: u16) -> Option<&'static Model> { known(vid, pid).filter(|_| !lock(&REFUSED).contains(&(vid, pid))) }
 /// Whether what OpenRGB says about a device means one of these.
 pub fn at(location: &str) -> bool {
     let l = location.to_lowercase();
     MODELS.iter().flat_map(|m| m.ids).any(|(vid, pid)| l.contains(&format!("vid_{vid:04x}&pid_{pid:04x}")) && model(*vid, *pid).is_some())
 }
-/// The same as that of a device file for this keyboard, so that its colours stay when someone makes one.
-fn id(vid: u16, pid: u16) -> String { format!("dev-{vid:04x}{pid:04x}") }
+/// Whether something else has this keyboard: a device file, which wins, or the learn helper.
+fn elsewhere(vid: u16, pid: u16) -> bool { devfile::files().iter().any(|f| (f.vid, f.pid) == (vid, pid)) || crate::learn::busy_with(&id_of(vid, pid)) }
 
 /// What OpenRGB calls these keyboards in its settings, and whether it may have them.
 pub fn in_openrgb() -> Vec<(String, bool)> {
     let refused = lock(&REFUSED).clone();
-    MODELS.iter().flat_map(|m| { let may = m.ids.iter().any(|i| refused.contains(i)); [(m.name.to_string(), may), (format!("{} (HP)", m.name), may)] }).collect()
+    MODELS.iter().flat_map(|m| { let may = m.ids.iter().any(|(vid, pid)| refused.contains(&(*vid, *pid)) && !elsewhere(*vid, *pid)); [(m.name.to_string(), may), (format!("{} (HP)", m.name), may)] }).collect()
 }
 
 /// Whether KB.Setup begins to drive a HyperX keyboard itself. `has`: OpenRGB has it. `connected`: OpenRGB runs now. `coming`: KB.Setup
@@ -213,14 +212,24 @@ pub fn watch(engine: &Arc<Engine>, connected: bool, coming: bool, calm: u64) {
     let mut mine = lock(&MINE);
     for (vid, pid) in MODELS.iter().flat_map(|m| m.ids) {
         let (vid, pid) = (*vid, *pid);
-        let id = id(vid, pid);
+        let id = id_of(vid, pid);
         if mine.contains(&id) {
-            if model(vid, pid).is_none() || connected && has(vid, pid) { mine.retain(|m| *m != id); engine.remove(&id); }
-        } else if let Some(model) = model(vid, pid).filter(|_| here.contains(&(vid, pid)) && !engine.has(&id) && !crate::learn::busy_with(&id) && ours(has(vid, pid), connected, coming, calm)) {
+            if model(vid, pid).is_none() || connected && has(vid, pid) || elsewhere(vid, pid) { mine.retain(|m| *m != id); engine.remove(&id); }
+        } else if let Some(model) = model(vid, pid).filter(|_| here.contains(&(vid, pid)) && !engine.has(&id) && !elsewhere(vid, pid) && ours(has(vid, pid), connected, coming, calm)) {
             engine.add(Arc::new(Mutex::new(model.info(&id))), Box::new(Keyboard::new(model, (vid, pid))));
             mine.push(id);
         }
     }
+}
+
+/// Lets go of a keyboard at once, as it is about to be learned.
+pub fn let_go(engine: &Engine, vid: u16, pid: u16) {
+    let (mut mine, id) = (lock(&MINE), id_of(vid, pid));
+    if mine.contains(&id) { mine.retain(|m| *m != id); engine.remove(&id); }
+}
+/// For the text to whoever helps: whether this keyboard is driven from here, or refused what it was sent.
+pub fn how(vid: u16, pid: u16) -> Option<&'static str> {
+    if lock(&MINE).contains(&id_of(vid, pid)) { Some("KB.Setup") } else if lock(&REFUSED).contains(&(vid, pid)) { Some("nothing (it refused)") } else { None }
 }
 
 pub struct Keyboard { model: &'static Model, usb: (u16, u16), messages: Vec<Message>, hid: Option<HidDevice>, refused: u8, worked: bool, rival: bool }

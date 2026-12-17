@@ -2,6 +2,7 @@
 use crate::devfile::{build, Kind, Part};
 use crate::devices::LAST;
 use crate::hyperx::{self, Model, MODELS};
+use crate::learn::{self, Sent, COLOURS};
 use crate::openrgb::{allowed, Program};
 use serde_json::json;
 
@@ -104,4 +105,49 @@ fn openrgb_is_told_to_leave_them() {
     assert!(read()["Server"]["test"] == 5 && read()["Detectors"]["detectors"]["HyperX Alloy Origins"] == true);
     assert!(!program.coming(), "there is no OpenRGB in it");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// What its maker's program sends when it repeats the same colours for as long as it is open: a round of messages every 20 ms, one
+/// millisecond apart. Each step is cut off in the middle of a round, and the colour changes in the middle of one too.
+fn repeated(model: &Model) -> (Vec<Sent>, Vec<u64>) {
+    let (places, messages) = model.plan();
+    let (mut sent, mut marks) = (Vec::new(), vec![1003]);
+    for step in 0..4u64 { marks.push(1003 + (step + 1) * 2000 + step * 3); }
+    for round in 0..500u64 {
+        for (n, m) in messages.iter().enumerate() {
+            let at = 1000 + round * 20 + n as u64;
+            let colour = COLOURS[marks.iter().filter(|m| **m + 700 <= at).count().clamp(1, 4) - 1];
+            sent.push(Sent { at, device: (1, 5), kind: m.kind, bytes: build(m, &vec![colour; places.len()], 0, 255) });
+        }
+    }
+    (sent, marks)
+}
+
+#[test]
+fn the_helper_learns_a_keyboard_that_is_sent_colours_all_the_time() {
+    for model in MODELS {
+        let (sent, marks) = repeated(model);
+        let (_, learned) = learn::find(&sent, &marks, &|s| learn::learn_colour(s).map(|(m, _)| m)).unwrap_or_else(|e| panic!("{}: {e}", model.name));
+        // From its first message, and with any colour just what the keyboard wants.
+        let wanted = model.plan().1;
+        assert_eq!(learned.len(), wanted.len(), "{}", model.name);
+        for (l, w) in learned.iter().zip(&wanted) { assert_eq!(build(l, &[[160, 0, 255]; 200], 0, 255), build(w, &[[160, 0, 255]; 200], 0, 255), "{}", model.name); }
+        assert_eq!(learn::again(&sent, (1, 5), &marks), Some(20), "{}", model.name);
+        // What is sent once is learned as it is, also when the messages for two rows of keys are the same.
+        let once: Vec<Sent> = (0..4).flat_map(|step| wanted.iter().enumerate().map(move |(n, m)| Sent { at: 2000 + step * 2000 + n as u64, device: (1, 5), kind: m.kind, bytes: build(m, &[COLOURS[step as usize]; 200], 0, 255) })).collect();
+        let (_, learned) = learn::find(&once, &[1000, 3000, 5000, 7000, 9000], &|s| learn::learn_colour(s).map(|(m, _)| m)).unwrap_or_else(|e| panic!("{}: {e}", model.name));
+        assert_eq!((learned.len(), learn::again(&once, (1, 5), &[1000, 3000, 5000, 7000, 9000])), (wanted.len(), None), "{}", model.name);
+    }
+}
+
+#[test]
+fn only_the_chosen_keyboard_is_learned() {
+    let s = |device| Sent { at: 1, device, kind: Kind::Output, bytes: vec![1] };
+    let ids = [((1, 5), (0x0951, 0x16e6)), ((1, 6), (0x0951, 0x16e4)), ((2, 5), (0x046d, 0xc33f))];
+    let mut sent = vec![s((1, 5)), s((1, 6)), s((2, 5))];
+    learn::only(&mut sent, &ids, (0x0951, 0x16e6)).unwrap();
+    assert_eq!(sent, [s((1, 5))]);
+    assert!(learn::only(&mut sent, &ids, (0x0951, 0x16e4)).unwrap_err().contains("Nothing was sent"));
+    assert!(learn::only(&mut vec![s((1, 5))], &ids, (0x0951, 0x16e5)).unwrap_err().contains("does not have this keyboard"));
+    assert!(!learn::busy_with("dev-095116e6"));
 }

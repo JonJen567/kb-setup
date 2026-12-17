@@ -27,11 +27,16 @@ pub struct Message { pub kind: Kind, pub parts: Vec<Part> }
 #[derive(Clone, Debug, PartialEq)]
 pub struct DpiSpec { pub messages: Vec<Message>, pub min: i64, pub max: i64, pub step: i64 }
 
+/// The same colours go out again after so long, unless the device needs them more often, and at most so often.
+pub const AGAIN: u64 = 3000;
+pub const SOONEST: u64 = 50;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct File {
     pub name: String, pub kind: String, pub vid: u16, pub pid: u16,
     pub usage_page: Option<u16>, pub usage: Option<u16>, pub interface: Option<i32>,
     pub colour: Vec<Message>, pub max: u8,
+    pub again: u64, // ms until the same colours are sent again
     pub keys: Vec<Option<String>>, // what each light is: a key's name as a browser gives it, such as "KeyG", "light" or nothing
     pub dpi: Option<DpiSpec>,
     pub stored: bool,  // it keeps each colour in its own memory, which wears: then it only gets settled colours, never moving effects
@@ -132,8 +137,9 @@ pub fn write_message(m: &Message) -> String {
     format!("{}: {}", if m.kind == Kind::Feature { "feature" } else { "output" }, words.join(" "))
 }
 
+pub fn id_of(vid: u16, pid: u16) -> String { format!("dev-{vid:04x}{pid:04x}") }
 impl File {
-    pub fn id(&self) -> String { format!("dev-{:04x}{:04x}", self.vid, self.pid) }
+    pub fn id(&self) -> String { id_of(self.vid, self.pid) }
     pub fn file_name(&self) -> String { format!("{:04x}-{:04x}.json", self.vid, self.pid) }
     /// How many lights the colour messages have.
     pub fn lights(&self) -> usize {
@@ -156,6 +162,7 @@ impl File {
             usage_page: number(&v["usage_page"]), usage: number(&v["usage"]), interface: v["interface"].as_i64().map(|i| i as i32),
             colour: messages(&v["colour"])?,
             max: v["max"].as_u64().unwrap_or(255).clamp(1, 255) as u8,
+            again: v["again"].as_u64().unwrap_or(AGAIN).clamp(SOONEST, AGAIN),
             keys: v["keys"].as_array().into_iter().flatten().map(|k| k.as_str().map(str::to_string)).collect(),
             dpi, stored: v["stored"] == true, checked: false, kept_as: String::new(),
         };
@@ -173,6 +180,7 @@ impl File {
         if !self.colour.is_empty() {
             v["colour"] = json!(lines(&self.colour));
             if self.max != 255 { v["max"] = self.max.into(); }
+            if self.again != AGAIN { v["again"] = self.again.into(); }
             v["stored"] = self.stored.into();
         }
         if self.keys.iter().any(Option::is_some) { v["keys"] = json!(self.keys); }
@@ -308,7 +316,14 @@ pub fn open_for(file: &File, test: &Message, bytes: &[u8]) -> Res<HidDevice> {
     let mut why = String::from("Not connected");
     for d in devices::list().iter().filter(|d| file.fits(d)) {
         let Ok(hid) = devices::open_info(d) else { continue };
-        match send_to(&hid, test, bytes) { Ok(()) => { devices::take_info(d); return Ok(hid); } Err(e) => why = e }
+        match send_to(&hid, test, bytes) {
+            Ok(()) => {
+                // A HyperX keyboard is only tried here. Who has it is said by its file, and without one OpenRGB may have it again.
+                if crate::hyperx::known(file.vid, file.pid).is_none() { devices::take_info(d); }
+                return Ok(hid);
+            }
+            Err(e) => why = e,
+        }
     }
     Err(why)
 }
@@ -319,7 +334,7 @@ pub struct FileDevice { file: File, hid: Option<HidDevice>, sent: Option<Vec<[u8
 impl FileDevice {
     pub fn new(file: File) -> FileDevice { FileDevice { file, hid: None, sent: None, settling: None, still: false } }
     pub fn info(file: &File) -> Info {
-        let mut i = Info::new(&file.id(), &file.name, file.places(), if file.stored { 1000 } else { 50 }, if file.stored { 2000 } else { 3000 });
+        let mut i = Info::new(&file.id(), &file.name, file.places(), if file.stored { 1000 } else { 50 }, if file.stored { 2000 } else { file.again });
         i.kind = Some(file.kind.clone());
         i
     }
@@ -396,7 +411,8 @@ pub fn set_dpi(dpi: &Value) -> Res<Value> {
 // ---- What has no driver yet ----
 
 /// Keyboards and mice that have a part of their maker's own (usually for lights and settings), that neither KB.Setup
-/// nor OpenRGB drives and that have no file.
+/// nor OpenRGB drives and that have no file. HyperX keyboards are always among them, as `known`: they take every colour without a word,
+/// so nobody but the one who looks at it can tell that one stays dark.
 pub fn unknown() -> Vec<Value> {
     let here = devices::list();
     let mut seen: Vec<(u16, u16)> = Vec::new();
@@ -407,15 +423,44 @@ pub fn unknown() -> Vec<Value> {
         if seen.contains(&key) { continue; }
         let parts: Vec<_> = here.iter().filter(|e| (e.vendor_id(), e.product_id()) == key).collect();
         let kind = if parts.iter().any(|e| e.usage_page() == 1 && e.usage() == 6) { "keyboard" } else if parts.iter().any(|e| e.usage_page() == 1 && e.usage() == 2) { "mouse" } else { continue };
-        if !parts.iter().any(|e| e.usage_page() >= 0xff00) { continue; }
+        let known = crate::hyperx::known(key.0, key.1);
+        if known.is_none() && !parts.iter().any(|e| e.usage_page() >= 0xff00) { continue; }
         seen.push(key);
         let usb = format!("vid_{:04x}&pid_{:04x}", key.0, key.1);
-        if devices::is_ours(None, "", &usb) || crate::hyperx::model(key.0, key.1).is_some() || devices::seen_by_openrgb(&usb) || files.iter().any(|f| (f.vid, f.pid) == key) { continue; }
+        if files.iter().any(|f| (f.vid, f.pid) == key) || known.is_none() && (devices::is_ours(None, "", &usb) || devices::seen_by_openrgb(&usb)) { continue; }
+        if let Some(model) = known {
+            found.push(json!({ "vid": format!("{:04x}", key.0), "pid": format!("{:04x}", key.1), "name": model.name, "maker": "HyperX", "kind": "keyboard", "known": true }));
+            continue;
+        }
         let name = parts.iter().find_map(|e| e.product_string().map(str::trim).filter(|s| !s.is_empty())).unwrap_or(if kind == "mouse" { "Mouse" } else { "Keyboard" });
         let maker = parts.iter().find_map(|e| e.manufacturer_string().map(str::trim).filter(|s| !s.is_empty())).unwrap_or("");
         found.push(json!({ "vid": format!("{:04x}", key.0), "pid": format!("{:04x}", key.1), "name": name, "maker": maker, "kind": kind }));
     }
     found
+}
+
+/// The keyboards and mice on USB, for the text to whoever helps: their ids, versions and parts, and who runs them.
+pub fn on_usb() -> Vec<Value> {
+    let here = devices::list();
+    let files = files();
+    let mut keys: Vec<(u16, u16)> = here.iter().filter(|d| d.usage_page() == 1 && [2, 6].contains(&d.usage())).map(|d| (d.vendor_id(), d.product_id())).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys.into_iter().map(|(vid, pid)| {
+        let parts: Vec<&DeviceInfo> = here.iter().filter(|d| (d.vendor_id(), d.product_id()) == (vid, pid)).collect();
+        let numbers = |own: bool| {
+            let mut all: Vec<i32> = parts.iter().filter(|d| !own || d.usage_page() >= 0xff00).map(|d| d.interface_number()).collect();
+            all.sort_unstable();
+            all.dedup();
+            all.iter().map(i32::to_string).collect::<Vec<_>>().join(" ")
+        };
+        let usb = format!("vid_{vid:04x}&pid_{pid:04x}");
+        let by = if files.iter().any(|f| (f.vid, f.pid) == (vid, pid)) { "a device file" } else if let Some(how) = crate::hyperx::how(vid, pid) { how }
+            else if devices::is_ours(None, "", &usb) { "KB.Setup" } else if devices::seen_by_openrgb(&usb) { "OpenRGB" } else { "nothing" };
+        let version = parts[0].release_number();
+        json!({ "kind": if parts.iter().any(|d| d.usage_page() == 1 && d.usage() == 6) { "keyboard" } else { "mouse" }, "usb": format!("{vid:04x}-{pid:04x}"),
+            "version": format!("{:x}.{:02x}", version >> 8, version & 0xff), "parts": numbers(false), "own": numbers(true), "by": by })
+    }).collect()
 }
 
 // ---- The shared list ----

@@ -79,6 +79,13 @@ fn files_are_read_and_written() {
     assert_eq!(File::from_json(&f.to_json()).unwrap(), f);
     let places = f.places();
     assert!(places[0] < places[2] && places[1] == 0.35, "{places:?}");
+    // How soon the same colours come again: only said when it is not the usual, and never so soon that nothing else gets through.
+    assert!(f.again == devfile::AGAIN && f.to_json()["again"].is_null());
+    let mut often = v.clone();
+    (often["again"], often["stored"]) = (json!(60), json!(false));
+    let often = File::from_json(&often).unwrap();
+    assert_eq!((devfile::FileDevice::info(&often).keep_alive, File::from_json(&often.to_json()).unwrap()), (60, often.clone()));
+    for (said, is) in [(0, devfile::SOONEST), (u64::MAX, devfile::AGAIN)] { let mut v = v.clone(); v["again"] = said.into(); assert_eq!(File::from_json(&v).unwrap().again, is); }
     assert_eq!(f.id(), "dev-258a0049");
     assert!(File::from_json(&json!({ "format": 2, "name": "x", "vid": 1, "pid": 1 })).is_err());
     assert!(File::from_json(&json!({ "format": 1, "name": "x", "vid": 1, "pid": 1 })).is_err(), "no messages");
@@ -196,7 +203,8 @@ fn only_the_last_frame_counts() {
     let early = [s(0, 1), s(10, 2)];
     let stream: Vec<Sent> = early.iter().cloned().chain([s(2000, 3), s(2010, 4), s(2030, 3), s(2040, 4), s(2060, 3), s(2070, 4)]).collect();
     let refs: Vec<&Sent> = stream.iter().collect();
-    let last = learn::last_burst(&refs);
+    let (last, again) = learn::last_frame(&refs);
+    assert_eq!(again, None, "only for a moment");
     assert_eq!(last.iter().map(|m| m.bytes[0]).collect::<Vec<_>>(), vec![3, 4]);
 }
 

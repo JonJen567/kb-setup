@@ -352,7 +352,7 @@ impl App {
         }).collect();
         let many = |v: &Value| v.as_array().map_or(0, Vec::len);
         let facts = json!({
-            "version": crate::update::VERSION, "windows": win::version(), "language": win::registry_text(r"Control Panel\International", "LocaleName"), "pc": win::desk(), "devices": devices,
+            "version": crate::update::VERSION, "windows": win::version(), "language": win::registry_text(r"Control Panel\International", "LocaleName"), "pc": win::desk(), "devices": devices, "usb": crate::devfile::on_usb(),
             "state": { "power": state["power"], "effect": state["effect"], "brightness": state["brightness"] },
             "scenes": many(&state["scenes"]), "groups": many(&state["groups"]), "times": many(&state["schedule"]),
             "gameMode": games["auto"], "gameNow": !games["active"].is_null(),

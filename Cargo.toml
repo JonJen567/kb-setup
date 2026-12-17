@@ -1,6 +1,6 @@
 [package]
 name = "kbsetup"
-version = "1.4.5"
+version = "1.4.6"
 edition = "2021"
 description = "Lights, air, sound and game modes for your own desk and room"
 license = "MIT"

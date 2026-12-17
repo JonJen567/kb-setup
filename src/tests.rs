@@ -740,12 +740,14 @@ fn the_report_tells_nothing_about_who_asks() {
     // The whole text, with a made-up word in every field there is.
     let facts = json!({ "version": "1.4.4", "windows": "11 25H2 (26200.1)", "language": "nb-NO", "pc": { "screens": [[2560, 1440]], "laptop": false, "name": "ANNAS-PC" },
         "devices": [{ "what": "lamp", "from": "wled", "status": "searching", "detail": "Annas rom at 10.0.0.3 is silent", "name": "Annas rom" }, { "what": "Kjøkken", "from": "kjøkken", "status": "connected", "detail": "" }],
+        "usb": [{ "kind": "keyboard", "usb": "0951-16e6", "version": "1.07", "parts": "0 1 2", "own": "2", "by": "KB.Setup", "name": "Annas tastatur" }, { "kind": "mouse", "usb": "Annas mus", "own": "", "by": "nothing (it refused)" }],
         "state": { "power": true, "effect": "static", "brightness": 70, "scene": "Annas kveld" }, "scenes": 2, "groups": 0, "times": 1, "gameMode": true, "gameNow": false,
         "openrgb": {}, "hue": { "paired": true, "quick": false, "lamps": 3, "error": "192.168.1.77 refused Qm3xT9vLkP0aZs8dFg7hJ2", "key": "Qm3xT9vLkP0aZs8dFg7hJ2" }, "home": true, "spotify": { "connected": false, "error": null }, "helper": null, "update": "annas-hus.local is silent" });
     let long = format!("{} Annas rom", "y".repeat(293));
     let text = report::write(&facts, &[("Now", &long), ("Before", "")], &private);
     for part in ["anna", "kjøkken", "192.168", "10.0.0", "Qm3x", "kveld"] { assert_eq!(count(&text, part), 0, "{part} in\n{text}"); }
     assert!(text.contains("KB.Setup 1.4.4 on Windows 11 25H2 (26200.1), language nb-NO") && text.contains("- lamp 1, wled: searching: [name] at [name] is silent") && text.contains("2560 x 1440"), "{text}");
+    assert!(text.contains("- keyboard 0951-16e6, version 1.07, parts 0 1 2, its maker's own 2, run by KB.Setup\n- mouse unknown, version unknown, parts unknown, its maker's own none, run by nothing (it refused)"), "{text}");
     // Names made of anything, in lines made of anything. The middle of each is a word that must not come out.
     let mut seed = 20261215u64;
     let mut next = |most: usize| { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (seed >> 33) as usize % most };
