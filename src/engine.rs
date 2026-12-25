@@ -1,12 +1,14 @@
 //! Keeps every device showing the room's state.
 use crate::color::{color_on_map, look, mix, scale, spots, Rgb};
 use crate::live::Live;
-use crate::util::{lock, now, sleep, spawn, Res};
+use crate::util::{effect_time, lock, sleep, spawn, ticks, Res};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const RETRY: u64 = 4000;
+const REST: u64 = 1000; // the longest that a light which only holds a colour goes without a look at the room
+const PARTING: u64 = 3000; // the longest that a device waits for the one it takes the place of
 const CROSSFADE: f64 = 700.0;
 const BATTERY_EVERY: u64 = 120_000;
 
@@ -75,8 +77,21 @@ impl Count {
 struct Room { state: Value, away: bool, fade: Option<Fade>, ramp: Option<Ramp>, count: Option<Count> }
 
 impl Room {
+    /// Whether a device only holds a colour or is dark: no effect moves, and no slow fade or timer runs.
+    fn still(&self, id: &str) -> bool {
+        let own = &self.state["devices"][id];
+        let off = self.away || self.state["power"] != true || own["on"] == false;
+        off || self.ramp.is_none() && self.count.is_none() && look(&self.state, own).effect == "static"
+    }
+    /// For how long the last change has been gliding in. None when it has arrived.
+    fn gliding(&self, now: u64) -> Option<u64> { self.fade.as_ref().map(|f| now.saturating_sub(f.at)).filter(|since| *since < CROSSFADE as u64) }
     fn dim(&self, now: u64) -> f64 {
         if self.away { 0.0 } else { self.ramped(now) * self.count.as_ref().map_or(1.0, |c| c.dim(now)) }
+    }
+    /// Whatever changes now is glided to from how the lights are at this moment.
+    fn fade_from_here(&mut self) {
+        let at = ticks();
+        self.fade = Some(Fade { from: self.state.clone(), dim: self.dim(at), at });
     }
     fn ramped(&self, now: u64) -> f64 {
         let Some(ramp) = &self.ramp else { return 1.0 };
@@ -100,7 +115,10 @@ fn blink_at(since: u64) -> Option<bool> { (since < BLINK).then(|| since / (BLINK
 
 pub struct Engine {
     room: Mutex<Room>,
+    changes: Mutex<u64>, // goes up when something changed that a light at rest has to know
+    changed: Condvar,
     entries: Mutex<Vec<Arc<Entry>>>,
+    leaving: Mutex<Vec<Arc<Entry>>>, // removed, but not done yet with giving their lighting back
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     live: Arc<Live>,
     /// What someone calls a device that is plugged in, by id. Such a device tells its own name each time it connects.
@@ -114,8 +132,22 @@ impl Engine {
     pub fn new(saved: &Value, live: Arc<Live>) -> Arc<Engine> {
         Arc::new(Engine {
             room: Mutex::new(Room { state: crate::state::from_saved(saved), away: false, fade: None, ramp: None, count: None }),
-            entries: Mutex::default(), threads: Mutex::default(), live, names: Mutex::default(), blink: Mutex::default(), running: AtomicBool::new(true), on_found: OnceLock::new(),
+            changes: Mutex::default(), changed: Condvar::new(), entries: Mutex::default(), leaving: Mutex::default(), threads: Mutex::default(), live, names: Mutex::default(), blink: Mutex::default(), running: AtomicBool::new(true), on_found: OnceLock::new(),
         })
+    }
+
+    /// Lets the lights that are at rest look at the room again.
+    fn wake(&self) { *lock(&self.changes) += 1; self.changed.notify_all(); }
+    /// Does something to the room, which every light then sees at once.
+    fn change<T>(&self, how: impl FnOnce(&mut Room) -> T) -> T {
+        let done = how(&mut lock(&self.room));
+        self.wake();
+        done
+    }
+    /// Waits until something has changed since `seen`, at most so long. Returns whether it has.
+    fn rest(&self, seen: u64, ms: u64) -> bool {
+        let changes = lock(&self.changes);
+        *self.changed.wait_timeout_while(changes, std::time::Duration::from_millis(ms), |now| *now == seen).unwrap_or_else(|e| e.into_inner()).0 != seen
     }
 
     pub fn names(&self) -> Value { lock(&self.names).clone().into() }
@@ -133,7 +165,9 @@ impl Engine {
     pub fn name_of(&self, info: &Info) -> String { lock(&self.names).get(&info.id).and_then(Value::as_str).unwrap_or(&info.name).into() }
 
     pub fn running(&self) -> bool { self.running.load(Ordering::Relaxed) }
-    pub fn state(&self) -> Value { lock(&self.room).state.clone() }
+    pub fn state(&self) -> Value { self.with_state(Value::clone) }
+    /// For what only looks at the settings: they are large to copy. The room is held meanwhile, so `read` must not ask for it again.
+    pub fn with_state<T>(&self, read: impl FnOnce(&Value) -> T) -> T { read(&lock(&self.room).state) }
     pub fn away(&self) -> bool { lock(&self.room).away }
     pub fn entries(&self) -> Vec<Arc<Entry>> { lock(&self.entries).clone() }
     pub fn ids(&self) -> Vec<String> { self.entries().iter().map(|e| lock(&e.info).id.clone()).collect() }
@@ -142,24 +176,24 @@ impl Engine {
 
     /// Changes the settings and what the lights show. `change` gets the current state. With crossfade, the lights glide there.
     pub fn set(&self, crossfade: bool, change: impl FnOnce(&Value) -> Res<Value>) -> Res<()> {
-        let mut room = lock(&self.room);
-        let next = change(&room.state)?;
-        let dim = room.dim(now());
-        let from = std::mem::replace(&mut room.state, next);
-        room.fade = crossfade.then(|| Fade { from, dim, at: now() });
-        room.ramp = None;
-        Ok(())
+        self.change(|room| {
+            let next = change(&room.state)?;
+            let at = ticks();
+            let dim = room.dim(at);
+            let from = std::mem::replace(&mut room.state, next);
+            room.fade = crossfade.then_some(Fade { from, dim, at });
+            room.ramp = None;
+            Ok(())
+        })
     }
 
     /// Changes settings that don't change the lights, leaving a running fade alone.
     pub fn adjust(&self, change: impl FnOnce(&Value) -> Res<Value>) -> Res<()> {
-        let mut room = lock(&self.room);
-        room.state = change(&room.state)?;
-        Ok(())
+        self.change(|room| { room.state = change(&room.state)?; Ok(()) })
     }
 
     /// Lets one light blink, so that its owner sees which it is.
-    pub fn blink(&self, light: &str) { *lock(&self.blink) = (light.into(), now()); }
+    pub fn blink(&self, light: &str) { *lock(&self.blink) = (light.into(), ticks()); self.wake(); }
     pub fn blinking(&self, light: &str, now: u64) -> Option<bool> {
         let blink = lock(&self.blink);
         if blink.0 == light { blink_at(now.saturating_sub(blink.1)) } else { None }
@@ -168,36 +202,31 @@ impl Engine {
     /// Brightens from dark, or dims to dark and then switches off, over some minutes.
     /// From where it is, when another one was still under way.
     pub fn start_ramp(&self, up: bool, minutes: i64) {
-        let mut room = lock(&self.room);
-        let at = now();
-        let from = if up && room.ramp.is_none() { 0.0 } else { room.ramped(at) };
-        room.ramp = Some(Ramp { up, from, at, length: minutes as u64 * 60_000 });
+        self.change(|room| {
+            let at = ticks();
+            let from = if up && room.ramp.is_none() { 0.0 } else { room.ramped(at) };
+            room.ramp = Some(Ramp { up, from, at, length: minutes as u64 * 60_000 });
+        });
     }
 
     pub fn set_away(&self, away: bool) {
-        let mut room = lock(&self.room);
-        if away == room.away { return; }
-        room.fade = Some(Fade { from: room.state.clone(), dim: room.dim(now()), at: now() });
-        room.away = away;
+        self.change(|room| if away != room.away { room.fade_from_here(); room.away = away; });
     }
 
     /// Takes back a dimming that has not ended.
     pub fn stop_dimming(&self) {
-        let mut room = lock(&self.room);
-        if !room.ramp.as_ref().is_some_and(|r| !r.up) { return; }
-        room.fade = Some(Fade { from: room.state.clone(), dim: room.dim(now()), at: now() });
-        room.ramp = None;
+        self.change(|room| if room.ramp.as_ref().is_some_and(|r| !r.up) { room.fade_from_here(); room.ramp = None; });
     }
-    pub fn dim_out(&self, minutes: i64) { if self.state()["power"] == true { self.start_ramp(false, minutes); } }
+    pub fn dim_out(&self, minutes: i64) { if self.with_state(|s| s["power"] == true) { self.start_ramp(false, minutes); } }
 
     /// Shows a timer with so many seconds left, of so many when it began. With none left it is taken back. Only the timer ends
     /// it, so the lights can be changed as always meanwhile.
     pub fn count(&self, left: u64, whole: u64) {
-        let mut room = lock(&self.room);
-        if left == 0 && room.count.is_none() { return; }
-        let at = now();
-        room.fade = Some(Fade { from: room.state.clone(), dim: room.dim(at), at });
-        room.count = (left > 0).then(|| Count { end: at + left * 1000, whole: whole.max(left) * 1000 });
+        self.change(|room| {
+            if left == 0 && room.count.is_none() { return; }
+            room.fade_from_here();
+            room.count = (left > 0).then(|| Count { end: ticks() + left * 1000, whole: whole.max(left) * 1000 });
+        });
     }
     pub fn counting(&self) -> bool { lock(&self.room).count.is_some() }
 
@@ -208,13 +237,16 @@ impl Engine {
         let Some(ramp) = room.ramp.clone().filter(|r| now.saturating_sub(r.at) >= r.length) else { return false };
         room.ramp = None;
         if !ramp.up { room.state["power"] = false.into(); }
-        !ramp.up
+        !ramp.up // no light is at rest while a ramp or a timer runs, so none has to be woken
     }
 
-    fn colors(&self, info: &Info, now: u64) -> Vec<Rgb> {
-        if let Some(lit) = self.blinking(&format!("devices/{}", info.id), now) { return vec![if lit { [255.0; 3] } else { [0.0; 3] }; info.positions.len()]; }
+    /// The colours of a device at this moment, and whether they stay so until something changes.
+    fn colors(&self, info: &Info, now: u64) -> (Vec<Rgb>, bool) {
+        if let Some(lit) = self.blinking(&format!("devices/{}", info.id), now) { return (vec![if lit { [255.0; 3] } else { [0.0; 3] }; info.positions.len()], false); }
         let live = self.live.readings();
-        self.glide(now, |state, dim| frame(state, info, now as f64 / 1000.0, &live, dim))
+        let colors = self.glide(now, |state, dim| frame(state, info, effect_time(), &live, dim));
+        let room = lock(&self.room);
+        (colors, room.still(&info.id) && room.gliding(now).is_none())
     }
 
     /// What `show` makes of the room as it is now, gliding there from how it was before the last change.
@@ -231,7 +263,10 @@ impl Engine {
         let entry = Arc::new(Entry { info, status: Mutex::new(Status { status: "connecting", detail: String::new(), battery: None }), gone: AtomicBool::new(false), warned: AtomicBool::new(false) });
         lock(&self.entries).push(entry.clone());
         let engine = self.clone();
-        lock(&self.threads).push(spawn(move || engine.drive(&entry, device)));
+        lock(&self.threads).push(spawn(move || {
+            engine.drive(&entry, device);
+            lock(&engine.leaving).retain(|e| !Arc::ptr_eq(e, &entry));
+        }));
     }
 
     pub fn has(&self, id: &str) -> bool { self.ids().iter().any(|i| i == id) }
@@ -239,37 +274,41 @@ impl Engine {
 
     /// Lets go of a device for good. It gets its own lighting back.
     pub fn remove(&self, id: &str) {
-        lock(&self.entries).retain(|e| { let stays = lock(&e.info).id != id; if !stays { e.gone.store(true, Ordering::Relaxed); } stays });
+        lock(&self.entries).retain(|e| {
+            let stays = lock(&e.info).id != id;
+            if !stays { lock(&self.leaving).push(e.clone()); e.gone.store(true, Ordering::Relaxed); }
+            stays
+        });
+        self.wake();
         lock(&self.threads).retain(|t| !t.is_finished());
     }
-    /// Whether a device only holds a colour or is dark: nothing moves, and no slow fade or timer runs.
-    pub fn still(&self, id: &str) -> bool {
-        let room = lock(&self.room);
-        let own = &room.state["devices"][id];
-        let off = room.away || room.state["power"] != true || own["on"] == false;
-        off || room.ramp.is_none() && room.count.is_none() && look(&room.state, own).effect == "static"
-    }
+    pub fn still(&self, id: &str) -> bool { lock(&self.room).still(id) }
     fn wanted(&self, entry: &Entry) -> bool { self.running() && !entry.gone.load(Ordering::Relaxed) }
 
     fn drive(&self, entry: &Entry, mut device: Box<dyn Device>) {
+        // One that was removed gives the device its own lighting back. That must not come after the first colours from here.
+        let (id, until) = (lock(&entry.info).id.clone(), ticks() + PARTING);
+        while lock(&self.leaving).iter().any(|e| lock(&e.info).id == id) && ticks() < until { sleep(20); }
         while self.wanted(entry) {
-            if let Err(e) = self.show(entry, &mut *device) {
+            // A fault in what drives one device must not leave it "connected" for ever while nobody drives it.
+            let end = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.show(entry, &mut *device))).unwrap_or_else(|_| Err("Something went wrong. Trying again in a moment".into()));
+            if let Err(e) = end {
                 *lock(&entry.status) = Status { status: "unavailable", detail: e, battery: None };
             }
             device.close();
-            let until = now() + RETRY;
-            while self.wanted(entry) && now() < until { sleep(400); }
+            let until = ticks() + RETRY;
+            while self.wanted(entry) && ticks() < until { sleep(400); }
         }
     }
 
     fn show(&self, entry: &Entry, device: &mut dyn Device) -> Res<()> {
         device.connect()?;
         if let Some(found) = self.on_found.get() { let id = lock(&entry.info).id.clone(); found(&id); } // without holding the device: the page may ask for it
-        let (mut last, mut sent_at, mut battery_at, mut look_at) = (None, 0, 0, now());
+        let (mut last, mut sent_at, mut battery_at, mut look_at) = (None, 0, 0, ticks());
         while self.wanted(entry) {
-            let began = now();
+            let (seen, began) = (*lock(&self.changes), ticks()); // before the room is looked at, so that no change is missed
             let info = lock(&entry.info).clone();
-            let colors = self.colors(&info, began);
+            let (colors, stay) = self.colors(&info, began);
             device.holds(self.still(&info.id));
             if last.as_ref() != Some(&colors) || began.saturating_sub(sent_at) >= info.keep_alive {
                 device.send(&colors)?;
@@ -293,7 +332,14 @@ impl Engine {
                     if charging || percent > 25 { entry.warned.store(false, Ordering::Relaxed); }
                 }
             }
-            sleep(info.interval.saturating_sub(now().saturating_sub(began)).max(5));
+            sleep(info.interval.saturating_sub(ticks().saturating_sub(began)).max(5));
+            if !stay { continue; }
+            // Nothing moves, so nothing is due before the same colours, a look at the device or its battery.
+            let due = sent_at.saturating_add(info.keep_alive).min(look_at + LOOK_EVERY + 1).min(battery_at + BATTERY_EVERY + 1);
+            if !self.rest(seen, due.saturating_sub(ticks()).min(REST)) { continue; }
+            // The very start of a crossfade shows nothing yet, and the next frame would only come after a whole interval.
+            let gliding = lock(&self.room).gliding(ticks());
+            if let Some(since) = gliding { sleep((info.interval / 2).saturating_sub(since)); }
         }
         device.release()
     }
@@ -312,8 +358,9 @@ impl Engine {
     /// Gives every device back its own lighting.
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
-        let until = now() + 5000;
+        self.wake();
+        let until = ticks() + 5000;
         let threads = std::mem::take(&mut *lock(&self.threads));
-        while now() < until && threads.iter().any(|t| !t.is_finished()) { sleep(20); }
+        while ticks() < until && threads.iter().any(|t| !t.is_finished()) { sleep(20); }
     }
 }

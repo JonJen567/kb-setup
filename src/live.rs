@@ -116,10 +116,10 @@ impl Live {
     fn watch_screen(&self, turn: u64) {
         // Windows can refuse a copy, for example while the PC is locked or a monitor changes. Then try again from the start.
         let (mut screen, mut failing, mut skip, mut failures, mut since) = (None, false, 0, 0, 0);
-        let mut place = None;
+        let (mut place, mut kept) = (None, None); // kept: the graphics card, between two connections to the screen
         while self.screen.load(Ordering::SeqCst) == turn {
             let wanted = screen::chosen(&self.places(), &lock(&self.follow)).cloned();
-            if wanted != place { (place, screen, skip) = (wanted, None, 0); } // another one was chosen, plugged in or moved
+            if wanted != place { (kept, place, screen, skip) = (screen.and_then(Screen::leave).or(kept), wanted, None, 0); } // another one was chosen, plugged in or moved
             if skip > 0 && !lock(&self.needs).quick {
                 skip -= 1;
                 let mut s = lock(&self.seen);
@@ -132,7 +132,7 @@ impl Live {
             skip = MOVIE_TURNS - 1;
             // What kept the graphics card from answering may be over, such as a locked PC. Its way costs much less, so it gets one try a minute.
             if matches!(screen, Some(Screen::Points(..))) && now() > since + 60_000 { (screen, failures) = (None, 3); }
-            if screen.is_none() { (screen, since) = (place.as_ref().and_then(|p| Screen::new(p, failures > 3)), now()); }
+            if screen.is_none() { (screen, since) = (place.as_ref().and_then(|p| Screen::new(p, failures > 3, &mut kept)), now()); }
             let pixels = screen.as_mut().and_then(Screen::copy);
             if pixels.is_none() != failing && failures != 3 { // the one try a minute is not worth a word
                 failing = !failing;
@@ -140,11 +140,12 @@ impl Live {
             }
             let Some(pixels) = pixels else {
                 failures += 1;
-                (screen, skip) = (None, 0);
+                // For the tries that follow at once: getting the card ready again would take half a second. The older way can go on for hours, so then it is let go.
+                (kept, screen, skip) = (screen.and_then(Screen::leave).or(kept).filter(|_| failures < 4), None, 0);
                 sleep(if failures == 1 || failures == 4 { 20 } else { 500 }); // a game that takes the whole screen ends it once, so start again right away. After 4 comes the older way
                 continue;
             };
-            failures = 0;
+            (failures, kept) = (0, None);
             let mut s = lock(&self.seen);
             if self.screen.load(Ordering::SeqCst) != turn { return; }
             s.take_screen(&pixels, now());
@@ -253,5 +254,37 @@ mod tests {
             }
             assert!(brightest > 10.0, "it does follow the picture");
         }
+    }
+
+    /// Windows ends the connection each time a game takes or gives back the whole screen. How long the lights then stand still,
+    /// and whether anything stays behind. Reads the screen, keeps nothing, sends nothing.
+    #[test]
+    #[ignore]
+    fn games_come_and_go() {
+        use crate::screen::{tests::spent, LOSE};
+        let live = Arc::new(Live::default());
+        println!("before {:?}", spent());
+        live.need(Needs { screen: true, quick: true, ..Needs::default() });
+        let at = || lock(&live.seen).at;
+        let next = || { let before = at(); while at() == before { sleep(1); } at() - before };
+        next(); sleep(1000);
+        let (mut still, mut early, mut most) = (Vec::new(), spent(), 0.0f64);
+        println!("following {early:?}");
+        for n in 1..=60 {
+            LOSE.store(true, Ordering::SeqCst);
+            while LOSE.load(Ordering::SeqCst) { sleep(1); }
+            still.push(next());
+            sleep(200);
+            let now = spent();
+            most = most.max(now.0);
+            if n == 5 { early = now; }
+            if n % 20 == 0 { println!("{n} times {now:?}"); }
+        }
+        live.need(Needs::default());
+        still.sort();
+        println!("stood still for {} ms half of the time, {} at most, and at most {most:.1} MB", still[30], still[59]);
+        sleep(10_000);
+        println!("let go {:?}", spent());
+        assert!(most < early.0 + 10.0, "{most} MB, and {early:?} after five");
     }
 }

@@ -16,7 +16,7 @@ use crate::sound::Sound;
 use crate::spotify::Spotify;
 use crate::storage::Storage;
 use crate::state::{self, LOOK};
-use crate::util::{lock, now, sleep, spawn, text, Res};
+use crate::util::{lock, now, sleep, spawn, text, ticks, Res};
 use crate::{fan, server, win};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -94,7 +94,7 @@ pub fn write_whole(file: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// Saves a little later, so that many changes at once are written once.
-pub fn save() { app().save_at.store(now() + 500, Ordering::Relaxed); }
+pub fn save() { app().save_at.store(ticks() + 500, Ordering::Relaxed); }
 pub fn save_now() {
     let a = app();
     let mut config = lock(&a.config);
@@ -124,7 +124,7 @@ pub fn save_now() {
         Ok(()) => a.unsaved.store(0, Ordering::Relaxed),
         Err(e) => { // another program may hold the file: again in a moment
             if a.unsaved.fetch_add(1, Ordering::Relaxed) == 0 { eprintln!("Settings not saved: {e}"); }
-            a.save_at.store(now() + 3000, Ordering::Relaxed);
+            a.save_at.store(ticks() + 3000, Ordering::Relaxed);
         }
     }
 }
@@ -323,12 +323,17 @@ impl Room for Here {
 }
 
 impl App {
-    pub fn watch_live(&self) {
+    pub fn watch_live(&self) { self.watch_for(self.engine.away()); }
+    /// `dark`: the lights are off while nobody is at the PC. Then no light shows the screen or the sound, so neither is followed.
+    fn watch_for(&self, dark: bool) -> state::Needs {
         static ONE: Mutex<()> = Mutex::new(());
         let _one = lock(&ONE); // or a slower thread could bring back what an older state needed
-        let mut needs = state::live_needs(&self.engine.state(), &self.engine.ids());
+        let ids = self.engine.ids();
+        let mut needs = self.engine.with_state(|s| state::live_needs(s, &ids));
+        if dark { (needs.screen, needs.quick, needs.audio) = (false, false, false); }
         needs.programs = self.games.watching();
         self.live.need(needs);
+        needs
     }
 
     /// The text for "Something is wrong" on the page. See report.rs for what is left out.
@@ -344,7 +349,7 @@ impl App {
             let what = lamp.map_or(d["kind"].as_str().unwrap_or(id), |_| "lamp");
             let from = match (lamp, file) {
                 (Some(l), _) => l["brand"].as_str().unwrap_or("").to_string(),
-                (_, Some(f)) => format!("device file {:04x}-{:04x}{}", f.vid, f.pid, if f.checked { "" } else { " (own)" }),
+                (_, Some(f)) => format!("device file {:04x}-{:04x}{}", f.vid, f.pid, if f.checked { "" } else if f.own { " (own)" } else { " (not checked)" }),
                 _ if id.starts_with("rgb-") => "through OpenRGB".into(),
                 _ => "built in".into(),
             };
@@ -373,7 +378,9 @@ impl App {
         openrgb["program"] = self.rgb_program.snapshot();
         let added: Vec<Value> = lock(&self.lamps).iter().map(|l| l["id"].clone()).collect();
         let addresses: Vec<String> = lock(&self.lamps).iter().chain(lock(&self.air.units).iter()).filter_map(|s| Some(format!("{} {}", s["brand"].as_str()?, s["ip"].as_str()?))).collect();
-        let mouse = self.engine.name_of(&lock(&self.mouse.info).clone());
+        let linked = self.mouse.connected();
+        let by_file = if linked { None } else { crate::devfile::dpi_mouse().map(|f| crate::devfile::FileDevice::info(&f)) };
+        let mouse = self.engine.name_of(&by_file.clone().unwrap_or_else(|| lock(&self.mouse.info).clone()));
         let found = lock(&self.found).clone(); // a copy: a device that connects holds itself and waits for the list
         json!({
             "state": self.engine.state(),
@@ -389,7 +396,7 @@ impl App {
             "addresses": addresses,
             "air": self.air.list(),
             "home": self.home.snapshot(),
-            "mouse": { "connected": self.mouse.connected() || crate::devfile::dpi_mouse().is_some(), "name": if self.mouse.connected() { mouse } else { crate::devfile::dpi_mouse().map_or(mouse, |f| self.engine.name_of(&crate::devfile::FileDevice::info(&f))) } },
+            "mouse": { "connected": linked || by_file.is_some(), "name": mouse },
             "picture": lock(&self.picture).clone(),
             "view": lock(&self.view).clone(),
             "pc": win::desk(),
@@ -406,16 +413,22 @@ impl App {
 
     /// Every second: the schedule, slow fades, and dark while nobody uses the PC.
     fn tick(&self, last_minute: &mut String, last: &mut u64) {
-        self.watch_live();
-        if self.engine.settle(now()) { self.hue.resend(None); save(); }
-        self.games.tick(self.live.programs(), now());
+        if self.engine.settle(ticks()) { self.hue.resend(None); save(); }
+        self.games.tick(self.live.programs(), ticks());
         // A controller does not count as use, so a game keeps the lights on by itself.
-        let limit = self.engine.state()["away"].as_u64().unwrap_or(0) * 60;
-        self.engine.set_away(!self.games.active() && limit > 0 && self.live.idle() >= limit);
+        let limit = self.engine.with_state(|s| s["away"].as_u64().unwrap_or(0)) * 60;
+        let away = !self.games.active() && limit > 0 && self.live.idle() >= limit;
+        if self.engine.away() && !away && self.watch_for(false).screen {
+            // Someone is back: the lights come on with the first picture of the screen, or they would begin in a wrong colour.
+            for _ in 0..15 { if self.live.readings().screen.is_some() { break; } sleep(20); }
+        }
+        self.engine.set_away(away);
+        self.watch_live();
         let (time, minute, day) = win::clock();
         if minute == *last_minute { return; }
         *last_minute = minute;
-        let schedule = state::with_sun(&self.engine.state(), crate::sun::today(&lock(&self.place)));
+        let sun = crate::sun::today(&lock(&self.place));
+        let schedule = self.engine.with_state(|s| state::with_sun(s, sun));
         let mut due = state::due_now(&schedule, &time, day);
         let slept = now().saturating_sub(std::mem::replace(last, now())) / 60_000; // the PC was asleep, or the clock jumped
         if due.is_empty() && slept > 1 { due = state::missed(&schedule, &time, day, slept.min(CATCH_UP) as i64); }
@@ -425,7 +438,7 @@ impl App {
     }
 
     fn run_scheduled(&self, entry: &Value) -> Res<()> {
-        let was_on = self.engine.state()["power"] == true;
+        let was_on = self.engine.with_state(|s| s["power"] == true);
         let (action, fade) = (entry["action"].as_str().unwrap_or(""), entry["fade"].as_i64().unwrap_or(0));
         if action == "off" {
             if fade > 0 && was_on { self.engine.start_ramp(false, fade); } else { set_power(false); }
@@ -468,6 +481,13 @@ fn watch_desk() {
         a.engine.add(Arc::new(Mutex::new(crate::devfile::FileDevice::info(&file))), Box::new(crate::devfile::FileDevice::new(file)));
     }
     crate::hyperx::watch(&a.engine, a.openrgb.connected(), a.rgb_program.coming(), a.openrgb.calm());
+}
+
+/// Does this again and again. A mistake in this program that ends one round must not end all that come after it: it is in the log, and
+/// after a minute it goes on.
+fn for_ever(mut round: impl FnMut(), rest: impl Fn()) {
+    const AFTER_ONE: u64 = if cfg!(test) { 10 } else { 60_000 };
+    loop { if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut round)).is_ok() { rest(); } else { sleep(AFTER_ONE); } }
 }
 
 /// Runs until asked to stop. Without devices, nothing on the desk, in the room or on the keyboard is touched.
@@ -524,7 +544,7 @@ pub fn serve(root: PathBuf, port: u16, with_devices: bool) -> Res<()> {
     println!("KB.Setup on http://127.0.0.1:{port}");
     if with_devices {
         for spec in lock(&a.lamps).clone() { if let Err(e) = start_lamp(&spec) { eprintln!("{}: {e}", spec["name"]); } }
-        spawn(|| loop { watch_desk(); sleep(3000); });
+        spawn(|| for_ever(watch_desk, || sleep(3000)));
         spawn(|| app().rgb_program.run(&app().openrgb));
         spawn(|| app().hue.run(&app().engine, &app().live));
         spawn(|| app().hue.run_fast(&app().engine, &app().live, crate::stream::PORT, save));
@@ -533,12 +553,15 @@ pub fn serve(root: PathBuf, port: u16, with_devices: bool) -> Res<()> {
         spawn(|| app().openrgb.run());
     }
     spawn(|| app().updates.run());
-    spawn(|| loop {
-        sleep(250);
+    spawn(|| for_ever(|| {
         let at = app().save_at.load(Ordering::Relaxed);
-        if at != 0 && now() >= at { save_now(); }
+        if at != 0 && ticks() >= at { save_now(); }
+    }, || sleep(250)));
+    spawn(|| {
+        let (mut minute, mut last) = (String::new(), now());
+        // While the room is dark because nobody is here, it is looked more often whether someone is back.
+        for_ever(|| app().tick(&mut minute, &mut last), || for _ in 0..4 { sleep(250); if app().engine.away() && app().live.idle() == 0 { break; } });
     });
-    spawn(|| { let (mut minute, mut last) = (String::new(), now()); loop { app().tick(&mut minute, &mut last); sleep(1000); } });
     server::run(&listener);
     Err(text("The page can no longer be served"))
 }
@@ -546,6 +569,15 @@ pub fn serve(root: PathBuf, port: u16, with_devices: bool) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_in_one_round_does_not_end_the_next_ones() {
+        let (said, heard) = std::sync::mpsc::channel();
+        let mut rounds = 0;
+        spawn(move || for_ever(|| { rounds += 1; if rounds == 2 { panic!("a fault that the test makes"); } let _ = said.send(rounds); }, || sleep(5)));
+        let heard: Vec<i32> = (0..3).map(|_| heard.recv_timeout(std::time::Duration::from_secs(5)).unwrap()).collect();
+        assert_eq!(heard, [1, 3, 4]);
+    }
 
     #[test]
     fn damaged_or_busy_settings_never_stop_it() {

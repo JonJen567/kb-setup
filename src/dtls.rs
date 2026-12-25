@@ -110,6 +110,14 @@ fn messages(record: &[u8]) -> Vec<(u8, u16, &[u8])> {
     out
 }
 
+/// Whether the bridge's whole answer is there: from its hello (2) to the word that it is done (14), with all in between. They may come
+/// in several packets, and one that was lost comes again when we ask again.
+fn whole(found: &[(u8, u16, Vec<u8>)]) -> bool {
+    let number = |what: u8| found.iter().find(|(kind, ..)| *kind == what).map(|(_, number, _)| *number);
+    let (Some(first), Some(last)) = (number(2), number(14)) else { return false };
+    (first..=last).all(|n| found.iter().any(|(_, number, _)| *number == n))
+}
+
 pub struct Dtls { socket: UdpSocket, next: [u64; 2], lock: Option<Cipher> } // next: how many records were sent in each epoch
 
 impl Dtls {
@@ -125,11 +133,11 @@ impl Dtls {
         let mine: [u8; 32] = random(32).try_into().map_err(|_| "No random numbers")?;
         let hello = |cookie: &[u8]| [&VERSION[..], &mine, &[0, cookie.len() as u8], cookie, &[0, 2], &SUITE, &[1, 0]].concat();
         let mut sent = message(1, 0, &hello(&[]));
-        let mut heard = me.ask(&[(HANDSHAKE, 0, sent.clone())], |found| found.iter().any(|(kind, ..)| *kind == 3 || *kind == 14))?;
+        let mut heard = me.ask(&[(HANDSHAKE, 0, sent.clone())], |found| found.iter().any(|(kind, ..)| *kind == 3) || whole(found))?;
         if let Some((_, _, ask)) = heard.iter().find(|(kind, ..)| *kind == 3) {
             let cookie = ask.get(15..).filter(|c| c.len() == ask[14] as usize).ok_or("The bridge's answer does not fit")?;
             sent = message(1, 1, &hello(cookie));
-            heard = me.ask(&[(HANDSHAKE, 0, sent.clone())], |found| found.iter().any(|(kind, ..)| *kind == 14))?;
+            heard = me.ask(&[(HANDSHAKE, 0, sent.clone())], whole)?;
         }
         heard.retain(|(kind, ..)| *kind != 3);
         heard.sort_by_key(|(_, number, _)| *number);
@@ -246,6 +254,13 @@ mod tests {
         assert!(cipher.open(DATA, [0, 1, 0, 0, 0, 0, 0, 8], &locked).is_err(), "and its place in the row");
         locked[9] ^= 1;
         assert!(cipher.open(DATA, number, &locked).is_err(), "a changed message is refused");
+    }
+
+    #[test]
+    fn an_answer_with_a_part_lost_is_not_whole() {
+        let heard = |all: &[(u8, u16)]| whole(&all.iter().map(|(kind, number)| (*kind, *number, Vec::new())).collect::<Vec<_>>());
+        assert!(heard(&[(2, 1), (14, 2)]) && heard(&[(14, 3), (12, 2), (2, 1)]), "in any order");
+        assert!(!heard(&[(14, 2)]) && !heard(&[(2, 1)]) && !heard(&[(2, 1), (14, 3)]) && !heard(&[]));
     }
 
     /// Against a program that others wrote: start `openssl s_server -dtls1_2 -accept 127.0.0.1:2199 -nocert -psk_identity lamp

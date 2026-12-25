@@ -4,8 +4,8 @@
 use crate::picture::{HEIGHT, WIDTH};
 use crate::util::wide;
 use crate::win::Canvas;
-use windows::core::{Interface, BOOL, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
+use windows::core::{Error, Interface, BOOL, PCWSTR};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE, LPARAM, LUID, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC};
@@ -60,9 +60,9 @@ pub fn chosen<'a>(all: &'a [Place], id: &str) -> Option<&'a Place> { all.iter().
 pub enum Screen { Card(Card), Points(Canvas, Place) }
 
 impl Screen {
-    /// `points`: the older way, also where the graphics card could.
-    pub fn new(place: &Place, points: bool) -> Option<Screen> {
-        if !points { if let Some(card) = Card::new(place) { return Some(Screen::Card(card)); } }
+    /// `points`: the older way, also where the graphics card could. `kept`: from the connection before, and where the card waits when Windows refuses this one.
+    pub fn new(place: &Place, points: bool, kept: &mut Option<Gear>) -> Option<Screen> {
+        if !points { if let Some(card) = Card::new(place, kept) { return Some(Screen::Card(card)); } }
         Some(Screen::Points(sampler()?, place.clone()))
     }
 
@@ -73,6 +73,9 @@ impl Screen {
             Screen::Points(canvas, place) => sample(canvas, place),
         }
     }
+
+    /// Ends the connection. The graphics card can be used for the next one, unless something is wrong with it.
+    pub fn leave(self) -> Option<Gear> { match self { Screen::Card(card) if card.fine => Some(card.gear), _ => None } }
 }
 
 fn sampler() -> Option<Canvas> {
@@ -89,23 +92,95 @@ fn sample(canvas: &Canvas, at: &Place) -> Option<Vec<u8>> {
     }
 }
 
-pub struct Card {
-    context: ID3D11DeviceContext,
-    source: IDXGIOutputDuplication,
-    shrunk: ID3D11Texture2D, // the whole picture, with smaller and smaller copies of itself
+/// The graphics card, ready to work. Getting it ready takes half a second, 50 MB and some ten threads of its driver, which go away
+/// only seconds after it is let go. So it is kept while Windows ends the connection to the screen and it is made again, as it
+/// is each time a game takes or gives back the whole screen. Several at once is what made the memory jump.
+pub struct Gear { device: ID3D11Device, context: ID3D11DeviceContext, card: LUID }
+
+impl Gear {
+    unsafe fn new(adapter: &IDXGIAdapter1, card: LUID) -> Option<Gear> {
+        let (mut device, mut context) = (None, None);
+        // Without the last flag the driver has a thread of its own do the drawing, which for these few steps costs more than it saves.
+        let how = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+        D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), how,
+            Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).ok()?;
+        Some(Gear { device: device?, context: context?, card })
+    }
+    /// Not after its driver was changed or fell over, or when it was taken out.
+    fn works(&self) -> bool { unsafe { self.device.GetDeviceRemovedReason() }.is_ok() }
+}
+
+/// Whether Windows refuses because of what the screen shows now, such as a game that takes all of it or a locked PC. Then nothing is wrong with the card.
+fn passing(e: &Error) -> bool {
+    [DXGI_ERROR_ACCESS_LOST, E_ACCESSDENIED, DXGI_ERROR_MODE_CHANGE_IN_PROGRESS, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED].contains(&e.code())
+}
+
+/// Makes a picture smaller on the graphics card, in strips from left to right: all at once would need four times the memory,
+/// 20 MB for 2560 x 1440.
+struct Shrinker {
+    strip: ID3D11Texture2D, // a part of the picture, with smaller and smaller copies of itself
     view: ID3D11ShaderResourceView,
-    small: ID3D11Texture2D,  // one of those copies, where the program can read it
+    small: ID3D11Texture2D, // the whole picture as the smallest of those copies, where the program can read it
+    wide: u32,
     level: u32,
-    size: (usize, usize),
+    size: (u32, u32),
+}
+const STRIPS: u32 = 4;
+
+impl Shrinker {
+    unsafe fn new(device: &ID3D11Device, width: u32, height: u32) -> Option<Shrinker> {
+        let mut level = 0;
+        while width >> (level + 1) >= WIDTH as u32 && height >> (level + 1) >= HEIGHT as u32 { level += 1; }
+        let size = (width >> level, height >> level);
+        // Whole points of the small picture in each strip. What is left over at the right and at the bottom, less than one of them, is not looked at.
+        let (wide, high) = (size.0.div_ceil(STRIPS) << level, size.1 << level);
+        let mut shape = D3D11_TEXTURE2D_DESC { Width: wide, Height: high, MipLevels: level + 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, CPUAccessFlags: 0, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 };
+        let (mut strip, mut small, mut view) = (None, None, None);
+        device.CreateTexture2D(&shape, None, Some(&mut strip)).ok()?;
+        (shape.Width, shape.Height, shape.MipLevels) = (size.0, size.1, 1);
+        (shape.Usage, shape.BindFlags, shape.CPUAccessFlags, shape.MiscFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0);
+        device.CreateTexture2D(&shape, None, Some(&mut small)).ok()?;
+        let strip = strip?;
+        device.CreateShaderResourceView(&strip, None, Some(&mut view)).ok()?;
+        Some(Shrinker { strip, view: view?, small: small?, wide, level, size })
+    }
+
+    unsafe fn take(&self, context: &ID3D11DeviceContext, picture: &ID3D11Texture2D) {
+        let part = |left, right, bottom| D3D11_BOX { left, top: 0, front: 0, right, bottom, back: 1 };
+        let (columns, (width, height)) = (self.wide >> self.level, self.size);
+        for x in (0..width).step_by(columns as usize) {
+            let n = columns.min(width - x);
+            context.CopySubresourceRegion(&self.strip, 0, 0, 0, 0, picture, 0, Some(&part(x << self.level, (x + n) << self.level, height << self.level)));
+            context.GenerateMips(&self.view);
+            context.CopySubresourceRegion(&self.small, 0, x, 0, 0, &self.strip, self.level, Some(&part(0, n, height)));
+        }
+    }
+
+    unsafe fn read(&self, context: &ID3D11DeviceContext) -> Option<Vec<u8>> {
+        let mut seen = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(&self.small, 0, D3D11_MAP_READ, 0, Some(&mut seen)).ok()?;
+        let (pitch, size) = (seen.RowPitch as usize, (self.size.0 as usize, self.size.1 as usize));
+        let out = shrink(std::slice::from_raw_parts(seen.pData as *const u8, pitch * size.1), pitch, size);
+        context.Unmap(&self.small, 0);
+        Some(out)
+    }
+}
+
+pub struct Card {
+    gear: Gear,
+    source: IDXGIOutputDuplication,
+    shrinker: Shrinker,
     last: Option<Vec<u8>>,
     place: Place,
+    fine: bool, // the card itself did what it was asked, also when Windows ended the connection
 }
 
 /// A turned screen comes lying down, so it is read the older way.
 fn upright(turn: DXGI_MODE_ROTATION) -> bool { [DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED].contains(&turn) }
 
 impl Card {
-    fn new(place: &Place) -> Option<Card> {
+    fn new(place: &Place, kept: &mut Option<Gear>) -> Option<Card> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
             for a in 0.. {
@@ -114,62 +189,49 @@ impl Card {
                     let Ok(output) = adapter.EnumOutputs(o) else { break };
                     let about = output.GetDesc().ok()?;
                     if !about.DeviceName.iter().copied().take_while(|c| *c != 0).eq(place.device.encode_utf16()) { continue; }
-                    if !upright(about.Rotation) { return None; } // asked here already: making the connection takes a fifth of a second
-                    return Card::on(&adapter, output.cast().ok()?, place.clone());
+                    if !upright(about.Rotation) { return None; } // asked here already: getting the card ready takes half a second
+                    return Card::on(&adapter, output.cast().ok()?, place.clone(), kept);
                 }
             }
             None
         }
     }
 
-    unsafe fn on(adapter: &IDXGIAdapter1, output: IDXGIOutput1, place: Place) -> Option<Card> {
-        let (mut device, mut context) = (None, None);
-        D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
-            Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context)).ok()?;
-        let (device, context): (ID3D11Device, ID3D11DeviceContext) = (device?, context?);
-        let source = output.DuplicateOutput(&device).ok()?;
+    unsafe fn on(adapter: &IDXGIAdapter1, output: IDXGIOutput1, place: Place, kept: &mut Option<Gear>) -> Option<Card> {
+        let card = adapter.GetDesc1().ok()?.AdapterLuid; // the screen can hang on another card than before
+        if !kept.as_ref().is_some_and(|g| g.card == card && g.works()) {
+            *kept = None; // let go first, or there are two for a moment
+            *kept = Gear::new(adapter, card);
+        }
+        let gear = kept.as_ref()?;
+        let source = match output.DuplicateOutput(&gear.device) {
+            Ok(source) => source,
+            Err(e) => { if !passing(&e) { *kept = None; } return None; }
+        };
         let about = source.GetDesc();
         if !upright(about.Rotation) { return None; }
-        let (width, height) = (about.ModeDesc.Width, about.ModeDesc.Height);
-        let mut level = 0;
-        while width >> (level + 1) >= WIDTH as u32 && height >> (level + 1) >= HEIGHT as u32 { level += 1; }
-        let size = (width >> level, height >> level);
-        let mut shape = D3D11_TEXTURE2D_DESC { Width: width, Height: height, MipLevels: level + 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, CPUAccessFlags: 0, MiscFlags: D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32 };
-        let (mut shrunk, mut small, mut view) = (None, None, None);
-        device.CreateTexture2D(&shape, None, Some(&mut shrunk)).ok()?;
-        (shape.Width, shape.Height, shape.MipLevels) = (size.0, size.1, 1);
-        (shape.Usage, shape.BindFlags, shape.CPUAccessFlags, shape.MiscFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32, 0);
-        device.CreateTexture2D(&shape, None, Some(&mut small)).ok()?;
-        let shrunk = shrunk?;
-        device.CreateShaderResourceView(&shrunk, None, Some(&mut view)).ok()?;
-        Some(Card { context, source, shrunk, view: view?, small: small?, level, size: (size.0 as usize, size.1 as usize), last: None, place })
+        let shrinker = Shrinker::new(&gear.device, about.ModeDesc.Width, about.ModeDesc.Height)?;
+        Some(Card { gear: kept.take()?, source, shrinker, last: None, place, fine: true })
     }
 
     fn copy(&mut self) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        if LOSE.swap(false, std::sync::atomic::Ordering::SeqCst) { return None; }
         unsafe {
             let (mut about, mut frame) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
             match self.source.AcquireNextFrame(0, &mut about, &mut frame) {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return self.shown(), // nothing moved
-                Err(_) => return None,
+                Err(e) => { self.fine = passing(&e); return None; }
             }
             let fresh = about.LastPresentTime != 0; // else only the mouse pointer moved, or nothing was drawn since the start
-            let mut done = !fresh;
-            if let (true, Some(picture)) = (fresh, frame.and_then(|f| f.cast::<ID3D11Texture2D>().ok())) {
-                self.context.CopySubresourceRegion(&self.shrunk, 0, 0, 0, 0, &picture, 0, None);
-                self.context.GenerateMips(&self.view);
-                self.context.CopySubresourceRegion(&self.small, 0, 0, 0, 0, &self.shrunk, self.level, None);
-                done = true;
-            }
+            let picture = frame.and_then(|f| f.cast::<ID3D11Texture2D>().ok()).filter(|_| fresh);
+            if let Some(picture) = &picture { self.shrinker.take(&self.gear.context, picture); }
             let _ = self.source.ReleaseFrame();
-            if !done { return None; }
             if fresh {
-                let mut seen = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context.Map(&self.small, 0, D3D11_MAP_READ, 0, Some(&mut seen)).ok()?;
-                let bytes = std::slice::from_raw_parts(seen.pData as *const u8, seen.RowPitch as usize * self.size.1);
-                self.last = Some(shrink(bytes, seen.RowPitch as usize, self.size));
-                self.context.Unmap(&self.small, 0);
+                let seen = picture.and_then(|_| self.shrinker.read(&self.gear.context));
+                self.fine = seen.is_some();
+                self.last = Some(seen?);
             }
             self.shown()
         }
@@ -198,8 +260,12 @@ fn shrink(bytes: &[u8], pitch: usize, (width, height): (usize, usize)) -> Vec<u8
     out
 }
 
+/// Lets the next copy fail, as when Windows ends the connection.
 #[cfg(test)]
-mod tests {
+pub static LOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub mod tests {
     use super::*;
 
     #[test]
@@ -212,6 +278,49 @@ mod tests {
         assert_eq!(out.len(), WIDTH * HEIGHT * 4);
         assert_eq!((&out[..3], &out[(WIDTH - 1) * 4..][..3]), (&[0u8, 0, 200][..], &[200u8, 0, 0][..]));
         assert_eq!(shrink(&[7; 64 * 36 * 4], 64 * 4, (64, 36)), [7; 64 * 36 * 4]);
+    }
+
+    /// The graphics card, strip by strip, finds what plain counting finds, on sizes that fit the strips and on some that do not.
+    fn shrinks_as_counted(adapter: &IDXGIAdapter1, sizes: &[(usize, usize)]) {
+        let gear = unsafe { Gear::new(adapter, LUID::default()) }.unwrap();
+        for &(width, height) in sizes {
+            // Waves of colour with a fine pattern on top, so that a point in the wrong place or left out shows.
+            let bytes: Vec<u8> = (0..width * height).flat_map(|n| {
+                let (x, y) = (n % width, n / width);
+                let wave = |v: usize, of: usize, by: f64| (110.0 + 100.0 * (v as f64 / of as f64 * by).sin()) as u8;
+                let fine = ((x * 7 + y * 13) % 32) as u8;
+                [wave(x, width, 9.0) + fine, wave(y, height, 7.0) + fine, wave(x + y, width + height, 11.0) + fine, 255]
+            }).collect();
+            let shape = D3D11_TEXTURE2D_DESC { Width: width as u32, Height: height as u32, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT, ..Default::default() };
+            let data = D3D11_SUBRESOURCE_DATA { pSysMem: bytes.as_ptr() as *const _, SysMemPitch: width as u32 * 4, SysMemSlicePitch: 0 };
+            let (seen, size, level) = unsafe {
+                let mut picture = None;
+                gear.device.CreateTexture2D(&shape, Some(&data), Some(&mut picture)).unwrap();
+                let shrinker = Shrinker::new(&gear.device, width as u32, height as u32).unwrap();
+                shrinker.take(&gear.context, &picture.unwrap());
+                (shrinker.read(&gear.context).unwrap(), (shrinker.size.0 as usize, shrinker.size.1 as usize), shrinker.level)
+            };
+            let (side, mut counted) = (1usize << level, Vec::new());
+            for y in 0..size.1 { for x in 0..size.0 { for k in 0..4 {
+                let sum: usize = (0..side * side).map(|n| bytes[((y * side + n / side) * width + x * side + n % side) * 4 + k] as usize).sum();
+                counted.push((sum / (side * side)) as u8);
+            } } }
+            let furthest = seen.iter().zip(shrink(&counted, size.0 * 4, size)).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+            assert!(furthest <= 3, "{width} x {height}: {furthest} of 255 apart");
+        }
+    }
+
+    #[test]
+    fn the_card_shrinks_as_counted() {
+        // Windows' own stand-in for a graphics card, which each PC has.
+        shrinks_as_counted(&unsafe { CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter() }.unwrap(), &[(1280, 720), (1366, 768), (100, 50)]);
+    }
+
+    #[test]
+    #[ignore]
+    fn each_card_shrinks_as_counted() {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        for n in 0.. { let Ok(adapter) = (unsafe { factory.EnumAdapters1(n) }) else { break }; shrinks_as_counted(&adapter, &[(2560, 1440), (1920, 1080), (3440, 1440), (1366, 768), (800, 600)]); }
     }
 
     #[test]
@@ -235,13 +344,72 @@ mod tests {
         println!("{} screens in {:?}", all.len(), t.elapsed());
         for (p, name) in all.iter().zip(names(&all)) {
             for points in [false, true] {
-                let mut screen = Screen::new(p, points).unwrap();
+                let mut screen = Screen::new(p, points, &mut None).unwrap();
                 let way = if matches!(screen, Screen::Card(_)) { "card" } else { "points" };
                 let seen = screen.copy().unwrap();
                 let of = |c: usize| seen.iter().skip(c).step_by(4).map(|v| *v as u32).sum::<u32>() / (seen.len() / 4) as u32;
                 println!("{name}, {} x {}, {way}: average {:?}", p.width, p.height, [of(2), of(1), of(0)]);
             }
         }
+    }
+
+    /// Megabytes of private memory, threads and handles of this program now.
+    pub fn spent() -> (f64, usize, u32) {
+        use windows::Win32::System::{Diagnostics::ToolHelp::*, Threading::{GetCurrentProcess, GetCurrentProcessId, GetProcessHandleCount}};
+        unsafe {
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+            let mut thread = THREADENTRY32 { dwSize: size_of::<THREADENTRY32>() as u32, ..Default::default() };
+            let (mut threads, mut handles, mut more) = (0, 0, Thread32First(all, &mut thread).is_ok());
+            while more { if thread.th32OwnerProcessID == GetCurrentProcessId() { threads += 1; } more = Thread32Next(all, &mut thread).is_ok(); }
+            let _ = windows::Win32::Foundation::CloseHandle(all);
+            GetProcessHandleCount(GetCurrentProcess(), &mut handles).unwrap();
+            (memory(), threads, handles)
+        }
+    }
+
+    fn memory() -> f64 {
+        use windows::Win32::System::{ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX}, Threading::GetCurrentProcess};
+        let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut _, size_of_val(&m) as u32).unwrap() };
+        m.PrivateUsage as f64 / 1048576.0
+    }
+
+    /// Whether memory stays behind when the connection to the graphics card is made again and again, as it is after each game that
+    /// takes the whole screen. Reads the screen, keeps nothing.
+    #[test]
+    #[ignore]
+    fn made_again() {
+        for n in 0..=40 {
+            let mut screen = Screen::new(chosen(&places(), "").unwrap(), false, &mut None).unwrap();
+            for _ in 0..3 { screen.copy(); std::thread::sleep(std::time::Duration::from_millis(20)); }
+            drop(screen);
+            if n % 10 == 0 { println!("{n} times: {:.1} MB", memory()); }
+        }
+    }
+
+    /// The same when the graphics card is kept between two connections, as the watching does. A new one each time fails this:
+    /// some 80 MB more after ten.
+    #[test]
+    #[ignore]
+    fn kept_between_connections() {
+        let (mut kept, mut early, mut slowest) = (None, (0.0, 0, 0), 0);
+        for n in 1..=200 {
+            let t = std::time::Instant::now();
+            let mut screen = Screen::new(chosen(&places(), "").unwrap(), false, &mut kept).unwrap();
+            if n > 1 { slowest = slowest.max(t.elapsed().as_millis()); }
+            assert!(matches!(screen, Screen::Card(_)), "Windows refused the connection");
+            for _ in 0..3 { screen.copy(); std::thread::sleep(std::time::Duration::from_millis(5)); }
+            kept = screen.leave();
+            assert!(kept.is_some());
+            let now = spent();
+            if n == 10 { early = now; }
+            if [1, 10, 50, 100, 200].contains(&n) { println!("{n} times: {:.1} MB, {} threads, {} handles", now.0, now.1, now.2); }
+            if n > 10 { assert!(now.0 < early.0 + 10.0 && now.1 < early.1 + 10 && now.2 < early.2 + 50, "after {n} times: {now:?}, after ten {early:?}"); }
+        }
+        println!("slowest connection {slowest} ms");
+        drop(kept);
+        std::thread::sleep(std::time::Duration::from_secs(10)); // the driver takes its time
+        println!("let go: {:?}", spent());
     }
 
     /// What a copy costs on this PC, both ways. Reads the screen, keeps nothing.
@@ -254,15 +422,10 @@ mod tests {
             windows::Win32::System::Threading::GetProcessTimes(windows::Win32::System::Threading::GetCurrentProcess(), a, b, c, d).unwrap();
             (c.dwLowDateTime as u64 + d.dwLowDateTime as u64) as f64 / 1e4
         };
-        let memory = || unsafe {
-            let mut m = windows::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS_EX::default();
-            windows::Win32::System::ProcessStatus::GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m as *mut _ as *mut _, size_of_val(&m) as u32).unwrap();
-            m.PrivateUsage as f64 / 1048576.0
-        };
         for points in [true, false] {
             println!("memory before {:.1} MB", memory());
-            let mut screen = Screen::new(chosen(&places(), "").unwrap(), points).unwrap();
-            println!("{}", match &screen { Screen::Card(c) => format!("card, {:?} level {}", c.size, c.level), _ => "points".into() });
+            let mut screen = Screen::new(chosen(&places(), "").unwrap(), points, &mut None).unwrap();
+            println!("{}", match &screen { Screen::Card(c) => format!("card, {:?} level {}", c.shrinker.size, c.shrinker.level), _ => "points".into() });
             let (mut times, cpu) = (Vec::new(), busy());
             let mut changed = 0; let mut before = Vec::new();
             for _ in 0..140 {

@@ -7,7 +7,7 @@ use crate::dtls::Dtls;
 use crate::engine::Engine;
 use crate::hue::{fast_colors, following, Hue};
 use crate::live::Live;
-use crate::util::{lock, now, sleep, Res};
+use crate::util::{lock, sleep, ticks, Res};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -15,6 +15,7 @@ pub const PORT: u16 = 2100;
 pub const MOST: usize = 10; // lamps in one area
 const TURN: u64 = 40;       // the bridge passes 25 changes a second on to the lamps
 const REST: u64 = 60_000;   // after it failed, or another program took the lamps
+const SLEPT: u64 = 5000;    // no message for so long: the PC was asleep. The bridge ends the connection by itself after ten seconds
 pub const AREAS: &str = "/clip/v2/resource/entertainment_configuration";
 
 /// One message: the colour of each channel as Hue's x, y and brightness, from 0 to 65535.
@@ -73,21 +74,35 @@ impl Hue {
 
     /// Runs beside the ordinary way, which leaves the lamps alone that are in `fast.lamps`.
     pub fn run_fast(&self, engine: &Engine, live: &Live, port: u16, save: fn()) {
-        let mut wait = 0;
+        let (mut wait, mut woke) = (0, None);
         while engine.running() {
+            if ticks() < wait || !lock(&self.bridge)["stream"].is_string() { sleep(200); continue; }
             let lamps = self.fast_lamps(engine);
-            if now() < wait || !lock(&self.bridge)["stream"].is_string() || !following(&engine.state(), &lamps) || engine.dim(now()) <= 0.0 { sleep(200); continue; }
+            if !self.wants_fast(engine, &lamps) { sleep(200); continue; }
             let before = lock(&self.bridge)["area"].clone();
             let end = self.hold(engine, live, &lamps, port);
             let held = std::mem::take(&mut *lock(&self.fast));
             for lamp in held.lamps { self.resend(Some(&lamp)); } // they went back to how they were
             lock(&self.fast).error = end.as_ref().err().cloned();
-            if end.is_err() { wait = now() + REST; }
+            match end {
+                Ok(End::Slept) => woke = Some(ticks()),
+                Ok(End::Done) => {}
+                Err(_) => wait = ticks() + if woke.is_some_and(|w| ticks() < w + REST) { SLEPT } else { REST }, // after sleep, the network needs a moment
+            }
             if lock(&self.bridge)["area"] != before { save(); }
         }
     }
+    fn wants_fast(&self, engine: &Engine, lamps: &[Value]) -> bool { engine.with_state(|s| following(s, lamps)) && engine.dim(ticks()) > 0.0 }
 
-    fn hold(&self, engine: &Engine, live: &Live, lamps: &[Value], port: u16) -> Res<()> {
+    /// Whether the fast way ends before its next message, and why. `gap` is how long ago the last one went out.
+    fn ends(&self, engine: &Engine, lamps: &[Value], key: &Value, turn: u8, gap: u64) -> Res<Option<End>> {
+        if gap > SLEPT { return Ok(Some(End::Slept)); } // asked first: after sleep the bridge has let go as well, but no other program is to blame
+        if lock(&self.fast).area.is_none() { return Err("Another program steers these lamps now".into()); }
+        let done = turn % 8 == 0 && (self.fast_lamps(engine) != lamps || !self.wants_fast(engine, lamps) || lock(&self.bridge)["stream"] != *key);
+        Ok(done.then_some(End::Done))
+    }
+
+    fn hold(&self, engine: &Engine, live: &Live, lamps: &[Value], port: u16) -> Res<End> {
         let area = self.area(lamps)?;
         if area["status"] == "active" { return Err("Another program steers these lamps now".into()); }
         let (id, channels) = (area["id"].as_str().unwrap_or("").to_string(), channels(&area, lamps));
@@ -98,25 +113,27 @@ impl Hue {
         end
     }
 
-    fn stream(&self, engine: &Engine, live: &Live, lamps: &[Value], area: &str, channels: &[(u8, usize)], port: u16) -> Res<()> {
+    fn stream(&self, engine: &Engine, live: &Live, lamps: &[Value], area: &str, channels: &[(u8, usize)], port: u16) -> Res<End> {
         let bridge = lock(&self.bridge).clone();
         let text = bridge["stream"].as_str().unwrap_or("");
         let key: Vec<u8> = (0..text.len() / 2).filter_map(|i| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()).collect();
         let mut link = Dtls::connect(bridge["ip"].as_str().unwrap_or(""), port, &self.application()?, &key)?;
         *lock(&self.fast) = Fast { lamps: lamps.iter().filter_map(|l| l["id"].as_str()).map(String::from).collect(), area: Some(area.into()), error: None };
-        let mut turn = 0u8;
+        let (mut turn, mut last) = (0u8, ticks());
         while engine.running() {
-            let began = now();
-            if lock(&self.fast).area.is_none() { return Err("Another program steers these lamps now".into()); }
-            if turn % 8 == 0 && (self.fast_lamps(engine) != lamps || !following(&engine.state(), lamps) || engine.dim(began) <= 0.0 || lock(&self.bridge)["stream"] != bridge["stream"]) { return Ok(()); }
-            let colors = fast_colors(engine, lamps, began, &live.readings());
+            let began = ticks();
+            if let Some(end) = self.ends(engine, lamps, &bridge["stream"], turn, began - last)? { return Ok(end); }
+            last = began;
+            let colors = fast_colors(engine, lamps, &live.readings());
             link.send(&packet(area, turn, &channels.iter().map(|(channel, lamp)| (*channel, colors[*lamp])).collect::<Vec<_>>()))?;
             turn = turn.wrapping_add(1);
-            sleep(TURN.saturating_sub(now().saturating_sub(began)).max(5));
+            sleep(TURN.saturating_sub(ticks().saturating_sub(began)).max(5));
         }
-        Ok(())
+        Ok(End::Done)
     }
 }
+#[derive(Debug, PartialEq)]
+enum End { Done, Slept }
 
 /// What the fast way is doing.
 #[derive(Default)]
@@ -148,6 +165,17 @@ mod tests {
         assert_eq!(channels(&area(&["b", "a", "a"]), &lamps), [(0, 1), (1, 0), (2, 0)], "a long strip has several channels");
     }
 
+    #[test]
+    fn sleep_is_no_other_program() {
+        let hue = Hue::new(json!({ "stream": "ab" }));
+        let engine = Engine::new(&json!({ "power": true }), Default::default());
+        let ends = |gap| hue.ends(&engine, &[], &json!("ab"), 1, gap);
+        assert_eq!(ends(40), Err("Another program steers these lamps now".into()));
+        assert_eq!(ends(3_600_000), Ok(Some(End::Slept)), "the bridge let go during the night");
+        lock(&hue.fast).area = Some("a".into());
+        assert_eq!((ends(40), ends(3_600_000)), (Ok(None), Ok(Some(End::Slept))));
+    }
+
     /// Against a stand-in for a bridge on this PC. Writes when each beat came, to compare with what the bridge heard.
     #[test]
     #[ignore]
@@ -164,7 +192,7 @@ mod tests {
         let mut beats = String::new();
         sleep(3000);
         for n in 0..40u64 {
-            beats += &format!("{}\n", now());
+            beats += &format!("{}\n", crate::util::now()); // the real time, as the bridge writes it too
             for k in 0..15 + n % 4 { live.pretend(if k == 0 { 1.0 } else { 0.0 }); sleep(40); }
         }
         std::fs::write(format!("{folder}/beats.txt"), beats).unwrap();

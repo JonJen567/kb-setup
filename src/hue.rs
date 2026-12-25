@@ -2,7 +2,7 @@
 use crate::color::{color_on_map, look, rgb_to_hue, round, spots, Live, Rgb};
 use crate::engine::Engine;
 use crate::search::{bridge_addresses, Patience};
-use crate::util::{base64, compare, from_base64, is_ipv4, lock, now, sleep, text, Res};
+use crate::util::{base64, compare, effect_time, from_base64, is_ipv4, lock, sleep, text, ticks, Res};
 use crate::stream::{Fast, AREAS, MOST};
 use crate::web::{connect_unchecked, exchange, Answer, Request};
 use native_tls::TlsStream;
@@ -104,16 +104,19 @@ pub fn target(state: &Value, light: &Value, x: f64, t: f64, live: &Live, dim: f6
 }
 
 /// The same for all the lamps of the fast way, with their brightness in the colour. Each has `at`, its standard place.
-pub fn fast_colors(engine: &Engine, lamps: &[Value], now: u64, live: &Live) -> Vec<Rgb> {
+pub fn fast_colors(engine: &Engine, lamps: &[Value], live: &Live) -> Vec<Rgb> {
     let ids: Vec<&str> = lamps.iter().map(|l| l["id"].as_str().unwrap_or("")).collect();
+    let (now, t) = (ticks(), effect_time());
     let mut colors = engine.glide(now, |state, dim| lamps.iter().zip(&ids).map(|(l, id)| {
-        shown(state, id, l["at"].as_f64().unwrap_or(0.5), now as f64 / 1000.0, live, dim).map_or([0.0; 3], |(rgb, strength)| rgb.map(|c| c * strength / 100.0))
+        shown(state, id, l["at"].as_f64().unwrap_or(0.5), t, live, dim).map_or([0.0; 3], |(rgb, strength)| rgb.map(|c| c * strength / 100.0))
     }).collect());
     for (color, id) in colors.iter_mut().zip(&ids) {
         if let Some(lit) = engine.blinking(&format!("hue/{id}"), now) { *color = if lit { [255.0; 3] } else { [0.0; 3] }; }
     }
     colors
 }
+
+fn used(state: &Value, light: &Value) -> bool { state["hue"][light["id"].as_str().unwrap_or("")]["included"] == true }
 
 /// Whether one of these lamps shows what happens on the PC. Only that is worth the fast way: while it is used, switches
 /// and other programs can't steer the lamps.
@@ -177,9 +180,8 @@ impl Hue {
 
     /// The lamps used here that can be steered the fast way, with their places among all that are used.
     pub fn fast_lamps(&self, engine: &Engine) -> Vec<Value> {
-        let state = engine.state();
         let lights = lock(&self.lights);
-        let mine: Vec<&Value> = lights.iter().filter(|l| state["hue"][l["id"].as_str().unwrap_or("")]["included"] == true).collect();
+        let mine: Vec<&Value> = engine.with_state(|state| lights.iter().filter(|l| used(state, l)).collect());
         mine.iter().enumerate().filter(|(_, l)| l["fast"].is_string()).take(MOST)
             .map(|(n, l)| json!({ "id": l["id"], "fast": l["fast"], "at": (n as f64 + 0.5) / mine.len() as f64 })).collect()
     }
@@ -224,14 +226,14 @@ impl Hue {
         let (mut refreshed, mut looked, mut patience) = (0, 0, Patience::default());
         while engine.running() {
             if !lock(&self.bridge)["key"].is_string() { sleep(1000); continue; }
-            let began = now();
+            let began = ticks();
             match self.pass(engine, live, &mut refreshed, &mut looked) {
-                Ok(()) => { patience = Patience::default(); sleep(GAP.saturating_sub(now().saturating_sub(began)).max(5)); } // what the bridge needed counts too
+                Ok(()) => { patience = Patience::default(); sleep(GAP.saturating_sub(ticks().saturating_sub(began)).max(5)); } // what the bridge needed counts too
                 Err(e) => {
                     let gone = e.starts_with(SILENT) || e == ANOTHER;
                     *lock(&self.error) = Some(text(e));
                     refreshed = 0;
-                    if gone && patience.is_up(now()) && self.find_again(bridge_addresses(), |ip| connect_unchecked(ip, TIMEOUT).ok().map(|(_, certificate)| certificate)) {
+                    if gone && patience.is_up(ticks()) && self.find_again(bridge_addresses(), |ip| connect_unchecked(ip, TIMEOUT).ok().map(|(_, certificate)| certificate)) {
                         eprintln!("{} The Hue Bridge has a new address", crate::win::clock().0);
                         self.resend(None);
                         crate::app::save();
@@ -245,44 +247,51 @@ impl Hue {
 
     /// Updates the lamp that is furthest from what it should show, or has waited longest for it.
     fn pass(&self, engine: &Engine, live: &crate::live::Live, refreshed: &mut u64, looked: &mut u64) -> Res<()> {
-        if now() - *refreshed > REFRESH {
+        if ticks() - *refreshed > REFRESH {
             self.refresh()?;
-            *refreshed = now();
+            *refreshed = ticks();
             *lock(&self.error) = None;
         }
-        if self.is_fast() && now() - *looked > LOOK_EVERY { *looked = now(); self.still_fast()?; }
-        let (state, dim, held) = (engine.state(), engine.dim(now()), live.held_readings());
-        let mine: Vec<Value> = lock(&self.lights).iter().filter(|l| state["hue"][l["id"].as_str().unwrap_or("")]["included"] == true).cloned().collect();
-        let quick = lock(&self.fast).lamps.clone();
-        let mut worst: Option<(f64, &str, Value, Value)> = None;
-        for (n, light) in mine.iter().enumerate() {
-            let id = light["id"].as_str().unwrap_or("");
-            if quick.iter().any(|q| q == id) || lock(&self.resting).get(id).is_some_and(|until| now() < *until) { continue; }
-            let blink = engine.blinking(&format!("hue/{id}"), now());
-            let mut body = target(&state, light, (n as f64 + 0.5) / mine.len() as f64, now() as f64 / 1000.0, &held, dim);
-            if let Some(lit) = blink { // a lamp without brightness has only on and off
-                body = json!({ "on": { "on": lit } });
-                if lit && light["dimmable"] == true { body["dimming"] = json!({ "brightness": 100 }); }
-            }
-            let need = match lock(&self.last).get(id) {
-                Some((last, _)) if *last == body => continue,
-                Some((last, at)) => change(last, &body) + now().saturating_sub(*at) as f64 / 25.0,
-                None => 1000.0,
-            };
-            if worst.as_ref().is_some_and(|w| w.0 >= need) { continue; }
-            let effect = look(&state, &state["hue"][id]).effect;
-            let mut sent = body.clone();
-            sent["dynamics"] = json!({ "duration": if blink.is_some() || effect == "music" { 100 } else if effect != "static" { (mine.len() - quick.len().min(mine.len() - 1)) as u64 * GAP } else { 300 } }); // moving ones glide until their next turn
-            worst = Some((need, id, body, sent));
-        }
-        if let Some((_, id, body, sent)) = worst {
-            lock(&self.last).insert(id.into(), (body, now())); // before sending, so that a change of mind meanwhile is not lost
-            let answer = self.request("PUT", &format!("/clip/v2/resource/light/{id}"), &sent.to_string());
-            let refused = match &answer { Ok(a) => refuses(a), Err(e) => e.starts_with(REFUSED) && !e.ends_with("429") && !e.ends_with("503") }; // those two: the bridge itself is busy
-            if refused || answer.is_err() { lock(&self.last).remove(id); }
-            if refused { lock(&self.resting).insert(id.into(), now() + REFRESH); } else { answer?; } // one without power must not hold up the others
-        }
+        if self.is_fast() && ticks() - *looked > LOOK_EVERY { *looked = ticks(); self.still_fast()?; }
+        let Some((id, body, sent)) = self.furthest(engine, &live.held_readings()) else { return Ok(()) };
+        lock(&self.last).insert(id.clone(), (body, ticks())); // before sending, so that a change of mind meanwhile is not lost
+        let answer = self.request("PUT", &format!("/clip/v2/resource/light/{id}"), &sent.to_string());
+        let refused = match &answer { Ok(a) => refuses(a), Err(e) => e.starts_with(REFUSED) && !e.ends_with("429") && !e.ends_with("503") }; // those two: the bridge itself is busy
+        if refused || answer.is_err() { lock(&self.last).remove(&id); }
+        if refused { lock(&self.resting).insert(id, ticks() + REFRESH); } else { answer?; } // one without power must not hold up the others
         Ok(())
+    }
+
+    /// The lamp that has to be told something first: its id, what it should show, and the message that says so.
+    fn furthest(&self, engine: &Engine, held: &Live) -> Option<(String, Value, Value)> {
+        let (now, t, dim) = (ticks(), effect_time(), engine.dim(ticks()));
+        let quick = lock(&self.fast).lamps.clone();
+        let lights = lock(&self.lights);
+        engine.with_state(|state| {
+            let mine: Vec<&Value> = lights.iter().filter(|l| used(state, l)).collect();
+            let mut worst: Option<(f64, &str, Value, Value)> = None;
+            for (n, light) in mine.iter().enumerate() {
+                let id = light["id"].as_str().unwrap_or("");
+                if quick.iter().any(|q| q == id) || lock(&self.resting).get(id).is_some_and(|until| now < *until) { continue; }
+                let blink = engine.blinking(&format!("hue/{id}"), now);
+                let mut body = target(state, light, (n as f64 + 0.5) / mine.len() as f64, t, held, dim);
+                if let Some(lit) = blink { // a lamp without brightness has only on and off
+                    body = json!({ "on": { "on": lit } });
+                    if lit && light["dimmable"] == true { body["dimming"] = json!({ "brightness": 100 }); }
+                }
+                let need = match lock(&self.last).get(id) {
+                    Some((last, _)) if *last == body => continue,
+                    Some((last, at)) => change(last, &body) + now.saturating_sub(*at) as f64 / 25.0,
+                    None => 1000.0,
+                };
+                if worst.as_ref().is_some_and(|w| w.0 >= need) { continue; }
+                let effect = look(state, &state["hue"][id]).effect;
+                let mut sent = body.clone();
+                sent["dynamics"] = json!({ "duration": if blink.is_some() || effect == "music" { 100 } else if effect != "static" { (mine.len() - quick.len().min(mine.len() - 1)) as u64 * GAP } else { 300 } }); // moving ones glide until their next turn
+                worst = Some((need, id, body, sent));
+            }
+            worst.map(|(_, id, body, sent)| (id.to_string(), body, sent))
+        })
     }
 }
 

@@ -3,11 +3,11 @@
 //! sets red, green, blue and white in the maker's program (or three DPI values), and the bytes that changed with them
 //! become the parts of the messages. Nothing is guessed: KB.Setup only ever sends back what the maker's program sent,
 //! with the colour or DPI put in. Then it tries the result, and asks whether the device shows it.
-use crate::devfile::{self, build, open_for, send_to, File, Kind, Message, Part};
-use crate::util::{lock, now, sleep, spawn, text, wide, Res};
+use crate::devfile::{self, build, open_for, send_to, File, Kind, Message, Part, MESSAGES as MOST};
+use crate::util::{lock, now, sleep, spawn, text, ticks, usb_text, wide, Res};
 use hidapi::HidDevice;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 // ---- Reading a recording ----
@@ -70,21 +70,32 @@ pub fn read_pcap(file: &[u8], ids: &mut Vec<((u16, u16), (u16, u16))>) -> Vec<Se
 // ---- Finding the parts ----
 
 const LONG: u64 = 500; // ms. What repeats for so long does not stop by itself
-const MOST: usize = 200; // messages in one frame
+const PAUSE: u64 = 400; // ms. What comes after so long is another group
 
 /// The last group of messages: those with no pause of 0.4 s between them. When the program sends the same frames over and over, only
-/// the last whole one, and how many ms there are from one to the next when it goes on and on.
+/// the last whole one, and how many ms there are from one to the next when it goes on and on, also with longer pauses between them.
 pub fn last_frame(sent: &[&Sent]) -> (Vec<Sent>, Option<u64>) {
-    let mut start = sent.len();
-    while start > 0 && (start == sent.len() || sent[start].at.saturating_sub(sent[start - 1].at) < 400) { start -= 1; }
-    let burst = &sent[start..];
+    let begins = |end: usize| (1..end).rev().find(|i| sent[*i].at.saturating_sub(sent[i - 1].at) >= PAUSE).unwrap_or(0);
+    let same = |a: &Sent, b: &Sent| a.kind == b.kind && a.bytes == b.bytes;
+    let (mut start, mut end) = (begins(sent.len()), sent.len());
+    // The step ended while a frame was on its way: the group before it has the whole of it.
+    let before = begins(start);
+    if end - start < start - before && (start..end).all(|i| same(sent[i], sent[before + i - start])) { (start, end) = (before, start); }
+    let burst = &sent[start..end];
     let n = burst.len();
-    let whole = || (burst.iter().map(|s| (*s).clone()).collect(), None);
+    // How long it usually took from one to the next, when the frame from `at` on had come again and again right before it.
+    let often = |at: usize, length: usize| {
+        let times = (1..=at / length.max(1)).take_while(|t| (0..length).all(|i| same(sent[at + i], sent[at - t * length + i]))).count();
+        let mut waits: Vec<u64> = (0..times).map(|t| sent[at - t * length].at.saturating_sub(sent[at - (t + 1) * length].at)).collect();
+        waits.sort_unstable();
+        (waits.iter().sum::<u64>() >= LONG).then(|| waits[(times - 1) / 2])
+    };
+    let whole = || (burst.iter().map(|s| (*s).clone()).collect(), often(start, n));
     // How far back from the end a frame of each length fits. The true length fits furthest: the messages for two rows of keys are
     // often the same too, but only within one frame.
     let (mut length, mut fits) = (0, 0);
     for l in 1..=(n / 2).min(MOST) {
-        let far = (l..n).rev().take_while(|i| burst[*i].kind == burst[i - l].kind && burst[*i].bytes == burst[i - l].bytes).count();
+        let far = (l..n).rev().take_while(|i| same(burst[*i], burst[i - l])).count();
         if far >= l && far > fits { (length, fits) = (l, far); }
     }
     if length == 0 { return whole(); }
@@ -95,10 +106,8 @@ pub fn last_frame(sent: &[&Sent]) -> (Vec<Sent>, Option<u64>) {
     let waits = |begin: usize| { let all: Vec<f64> = (begin..n).step_by(length).filter(|i| *i > first).map(wait).collect(); all.iter().sum::<f64>() / all.len() as f64 };
     let mut begin = first + fits % length;
     for b in first..first + length { if waits(b) > waits(begin) { begin = b; } }
-    let times = (n - begin) / length - 1;
-    let last = begin + times * length;
-    let lasts = burst[last].at - burst[begin].at;
-    (burst[last..last + length].iter().map(|s| (*s).clone()).collect(), (times > 1 && lasts >= LONG).then(|| lasts / times as u64))
+    let last = begin + ((n - begin) / length - 1) * length;
+    (burst[last..last + length].iter().map(|s| (*s).clone()).collect(), often(start + last, length))
 }
 
 /// The checksum that makes this byte in each step, over the bytes before it.
@@ -125,12 +134,15 @@ pub fn again(sent: &[Sent], device: (u16, u16), marks: &[u64]) -> Option<u64> {
     let found: Vec<u64> = all.iter().filter_map(|(_, again)| *again).collect();
     if found.len() * 2 > all.len() { found.into_iter().min() } else { None }
 }
+const NOTHING: &str = "Nothing was sent to a device while you made the changes. Was it done in the maker's program?";
+const UNLIKE: &str = "Something was sent in every step, but not in a way the helper can compare. Try again: change only what each step asks for, and wait two seconds before Done";
 /// For each step, the device's last messages; all steps must have the same kinds and lengths of messages.
-fn aligned(sent: &[Sent], device: (u16, u16), marks: &[u64]) -> Option<Vec<Vec<Sent>>> {
+fn aligned(sent: &[Sent], device: (u16, u16), marks: &[u64]) -> Res<Vec<Vec<Sent>>> {
     let steps: Vec<Vec<Sent>> = frames(sent, device, marks).into_iter().map(|(frame, _)| frame).collect();
-    let first = steps.first()?;
-    if first.is_empty() || first.len() > MOST { return None; }
-    steps.iter().all(|s| s.len() == first.len() && s.iter().zip(first).all(|(a, b)| a.kind == b.kind && a.bytes.len() == b.bytes.len())).then_some(steps)
+    if steps.is_empty() || steps.iter().any(Vec::is_empty) { return Err(NOTHING.into()); }
+    let first = &steps[0];
+    let alike = first.len() <= MOST && steps.iter().all(|s| s.len() == first.len() && s.iter().zip(first).all(|(a, b)| a.kind == b.kind && a.bytes.len() == b.bytes.len()));
+    if alike { Ok(steps) } else { Err(UNLIKE.into()) }
 }
 
 /// What one byte is, given its value in each step: fixed, a colour, a DPI or a checksum.
@@ -207,10 +219,10 @@ pub fn find(sent: &[Sent], marks: &[u64], learn: &dyn Fn(&[Vec<Sent>]) -> Res<Ve
     let mut devices: Vec<(u16, u16)> = sent.iter().map(|s| s.device).collect();
     devices.sort();
     devices.dedup();
-    let mut why = "Nothing was sent to a device while you made the changes. Was it done in the maker's program?".to_string();
+    let mut why = NOTHING.to_string();
     let mut best: Option<((u16, u16), Vec<Message>, usize)> = None;
     for d in devices {
-        let Some(steps) = aligned(sent, d, marks) else { continue };
+        let steps = match aligned(sent, d, marks) { Ok(steps) => steps, Err(e) => { if why == NOTHING { why = e; } continue; } };
         match learn(&steps) {
             Ok(messages) => {
                 let found = messages.iter().flat_map(|m| &m.parts).filter(|p| !matches!(p, Part::Byte(_))).count();
@@ -228,7 +240,9 @@ pub fn changing(messages: &[Message]) -> Vec<Message> { messages.iter().filter(|
 // ---- The steps on the page ----
 
 const HUBS: usize = 12; // a PC has two to six
-const USBPCAP: &str = r"C:\Program Files\USBPcap\USBPcapCMD.exe";
+const RECORDS: u64 = 600_000; // ms for all steps. The recording itself goes on for a minute more, see `recording`
+const LARGEST: u64 = if cfg!(test) { 1_000_000 } else { 500_000_000 }; // bytes of the whole recording. Lights take a few million, but a camera on USB fills that in seconds
+const TOO_LARGE: &str = "The recording got too large. Something else on USB sends a lot, such as a camera, a microphone or a disk. Unplug it, or close what uses it, and start again";
 const TEST: [u8; 3] = [160, 0, 255]; // purple: none of the colours that were set
 
 #[derive(Default)]
@@ -236,6 +250,7 @@ struct Learning {
     phase: &'static str, what: String, folder: PathBuf, recorded: PathBuf, marks: Vec<u64>, dpis: Vec<i64>, why: String,
     file: Option<File>, tries: Vec<Vec<Message>>, tried: usize, hid: Option<HidDevice>,
     slot: usize, // while keys are mapped
+    began: u64, // when the first step did. `marks` are by the clock of Windows, as the recording is, and this and `touched` by one that nobody sets
     touched: u64, // when someone last pressed something here
     usb: Option<(u16, u16)>, // only this one is learned, and the lights leave it alone meanwhile
     shown: u32, // the number of what is lit now, for `keep_lit`
@@ -243,21 +258,30 @@ struct Learning {
 impl Learning {
     /// The one keyboard that is being learned now, until it is done or has failed.
     fn learning(&self) -> Option<(u16, u16)> { self.usb.filter(|_| !["failed", "saved", "mapped"].contains(&self.phase)) }
+
+    /// Why it ends by itself now (by `ticks`), if it does. What works already waits for its name for as long as it takes, unless a keyboard is dark meanwhile.
+    fn over(&self, now: u64) -> Option<&'static str> {
+        if self.phase == "step" && now.saturating_sub(self.began) > RECORDS { return Some("The recording stops after ten minutes, and the steps were not done by then. Start again"); }
+        let waits = self.learning().is_some() || !["failed", "saved", "mapped", "mapping", "stored", "ready"].contains(&self.phase);
+        (waits && now.saturating_sub(self.touched) > 900_000).then_some("Nothing was pressed for fifteen minutes, so the helper stopped")
+    }
 }
 static NOW: Mutex<Option<Learning>> = Mutex::new(None);
 
+/// Where the installer of USBPcap puts it: a folder where only administrators can write, on whichever drive that is.
+fn usbpcap() -> Option<PathBuf> { crate::win::known_folder("ProgramFiles").map(|p| p.join("USBPcap\\USBPcapCMD.exe")).filter(|p| p.exists()) }
+
 pub fn status() -> Value {
     let l = lock(&NOW);
-    let Some(l) = l.as_ref() else { return json!({ "phase": "idle", "usbpcap": std::path::Path::new(USBPCAP).exists() }) };
+    let Some(l) = l.as_ref() else { return json!({ "phase": "idle", "usbpcap": usbpcap().is_some() }) };
     let f = l.file.as_ref();
     json!({ "phase": l.phase, "what": l.what, "step": l.marks.len().saturating_sub(1), "steps": if l.what == "dpi" { 3 } else { 4 }, "why": l.why,
         "name": f.map(|f| f.name.clone()), "kind": f.map(|f| f.kind.clone()), "lights": f.map(File::lights), "id": f.map(File::id), "slot": l.slot, "dpis": l.dpis })
 }
 
-fn set(phase: &'static str) { if let Some(l) = lock(&NOW).as_mut() { l.phase = phase; } }
-fn fail(why: impl Into<String>) {
-    if let Some(l) = lock(&NOW).as_mut() { l.phase = "failed"; l.why = why.into(); l.hid = None; }
-}
+/// Does something with what is being learned, unless another one was begun meanwhile. Each has a folder of its own.
+fn of<T>(folder: &Path, with: impl FnOnce(&mut Learning) -> T) -> Option<T> { lock(&NOW).as_mut().filter(|l| l.folder == folder).map(with) }
+fn fail(folder: &Path, why: &str) { of(folder, |l| (l.phase, l.why, l.hid) = ("failed", why.into(), None)); }
 
 /// What runs with administrator rights, as one line for cmd.exe. Other programs of the same person must not be able to change what it
 /// does, so it uses only Windows' own small programs, each by its full path. None of them is a .NET program: .NET (and so PowerShell)
@@ -294,11 +318,12 @@ pub fn cmd_arguments(system: &str, script: &str) -> String {
 }
 
 /// The recording needs administrator rights, so it is started through Windows' prompt.
-fn record(watch: &std::path::Path, folder: &std::path::Path) -> Res<()> {
-    let (watch, folder) = (watch.display().to_string(), folder.display().to_string());
-    if watch.contains(['"', '%']) { return Err("The folder for temporary files has a strange name".into()); } // both mean something to cmd.exe, also inside quotes
+fn strange(path: &str) -> bool { path.contains(['"', '%']) } // both mean something to cmd.exe, also inside quotes
+fn record(usbpcap: &Path, watch: &Path, folder: &Path) -> Res<()> {
+    let (usbpcap, watch, folder) = (usbpcap.display().to_string(), watch.display().to_string(), folder.display().to_string());
+    if [&usbpcap, &watch, &folder].iter().any(|path| strange(path)) { return Err("The folder for temporary files or for programs has a strange name".into()); }
     let system = crate::win::system_folder().ok_or("Windows did not say where it is")?;
-    let script = recording(&system, USBPCAP, &watch, &folder, &crate::win::my_sid().ok_or("Windows did not say who is signed in")?);
+    let script = recording(&system, &usbpcap, &watch, &folder, &crate::win::my_sid().ok_or("Windows did not say who is signed in")?);
     use windows::{core::PCWSTR, Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE}};
     let (verb, exe, args, from) = (wide("runas"), wide(&format!("{system}\\cmd.exe")), wide(&cmd_arguments(&system, &script)), wide(&system));
     let done = unsafe { ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(exe.as_ptr()), PCWSTR(args.as_ptr()), PCWSTR(from.as_ptr()), SW_HIDE) };
@@ -306,11 +331,11 @@ fn record(watch: &std::path::Path, folder: &std::path::Path) -> Res<()> {
     Ok(())
 }
 fn start(what: &str, usb: Option<(u16, u16)>) -> Res<()> {
-    if !std::path::Path::new(USBPCAP).exists() { return Err("USBPcap is not installed".into()); }
+    let usbpcap = usbpcap().ok_or("USBPcap is not installed")?;
     if let Some((vid, pid)) = usb {
         // KB.Setup takes it from the OpenRGB it started itself, but cannot do that with another one.
         let a = crate::app::app();
-        if a.openrgb.connected() && a.rgb_program.snapshot()["running"] != true && crate::devices::seen_by_openrgb(&format!("vid_{vid:04x}&pid_{pid:04x}")) {
+        if a.openrgb.connected() && a.rgb_program.snapshot()["running"] != true && crate::devices::seen_by_openrgb(&usb_text(vid, pid)) {
             return Err("Close OpenRGB first, also by the clock. It sends this keyboard its own colours all the time".into());
         }
     }
@@ -321,22 +346,22 @@ fn start(what: &str, usb: Option<(u16, u16)>) -> Res<()> {
     let folder = std::env::temp_dir().join(format!("KB.Setup learning {chance}"));
     let recorded = crate::win::known_folder("ProgramFiles").ok_or("Windows did not say where programs are")?.join(format!("KB.Setup recording {chance}"));
     std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(folder.join("go"), "")).map_err(text)?;
-    if let Err(e) = record(&folder, &recorded) { let _ = std::fs::remove_dir_all(&folder); return Err(e); }
-    *lock(&NOW) = Some(Learning { phase: "starting", what: what.into(), folder: folder.clone(), touched: now(), usb, ..Default::default() });
+    if let Err(e) = record(&usbpcap, &folder, &recorded) { let _ = std::fs::remove_dir_all(&folder); return Err(e); }
+    *lock(&NOW) = Some(Learning { phase: "starting", what: what.into(), folder: folder.clone(), touched: ticks(), usb, ..Default::default() });
     if let Some((vid, pid)) = usb { crate::hyperx::let_go(&crate::app::app().engine, vid, pid); } // or its own colours would be learned
     spawn(move || {
-        let mine = |l: &&mut Learning| l.phase == "starting" && l.folder == folder;
+        let waits = || of(&folder, |l| l.phase == "starting") == Some(true);
         for _ in 0..240 { // a minute for the prompt
             if recorded.join("started").exists() {
                 sleep(1500); // until the recording has really begun
-                if let Some(l) = lock(&NOW).as_mut().filter(mine) { l.recorded = recorded; l.marks.push(now()); l.phase = "step"; }
+                of(&folder, |l| if l.phase == "starting" { (l.recorded, l.began, l.phase) = (recorded, ticks(), "step"); l.marks.push(now()); });
                 return;
             }
-            if lock(&NOW).as_mut().filter(mine).is_none() { return; }
+            if !waits() { return; }
             sleep(250);
         }
         let _ = std::fs::remove_dir_all(&folder);
-        fail("The recording did not start. Was the Windows prompt answered with yes?");
+        fail(&folder, "The recording did not start. Was the Windows prompt answered with yes?");
     });
     Ok(())
 }
@@ -352,16 +377,22 @@ fn done(dpi: Option<i64>) -> Res<()> {
     l.phase = "working";
     let (folder, recorded, marks, what, dpis, usb) = (l.folder.clone(), l.recorded.clone(), l.marks.clone(), l.what.clone(), l.dpis.clone(), l.usb);
     spawn(move || match finish(&folder, &recorded, &marks, &what, &dpis, usb) {
-        Ok((file, tries)) => { if let Some(l) = lock(&NOW).as_mut() { l.file = Some(file); l.tries = tries; l.phase = "close"; } }
-        Err(e) => fail(e),
+        Ok((file, tries)) => { of(&folder, |l| (l.file, l.tries, l.phase) = (Some(file), tries, "close")); }
+        Err(e) => fail(&folder, &e),
     });
     Ok(())
 }
 
+/// How many bytes were recorded so far. A folder that lists its files knows their size only from the last time each was closed, so each is asked.
+fn size_of(recorded: &Path) -> u64 {
+    std::fs::read_dir(recorded).into_iter().flatten().flatten().filter_map(|e| std::fs::metadata(e.path()).ok()).map(|m| m.len()).sum()
+}
+
 /// Everything recorded, and which device is which. The recording is taken away as soon as it is read, also when that fails.
-fn read_recording(folder: &std::path::Path, recorded: &std::path::Path) -> Res<(Vec<Sent>, Vec<((u16, u16), (u16, u16))>)> {
+fn read_recording(folder: &Path, recorded: &Path) -> Res<(Vec<Sent>, Vec<((u16, u16), (u16, u16))>)> {
     let _ = std::fs::remove_file(folder.join("go"));
     for _ in 0..40 { if recorded.join("stopped").exists() { break; } sleep(250); }
+    if size_of(recorded) > LARGEST { return Err(TOO_LARGE.into()); }
     let (mut sent, mut ids) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(recorded).map_err(text)?.flatten() {
         if entry.path().extension().is_some_and(|e| e == "pcap") {
@@ -384,7 +415,7 @@ pub fn only(sent: &mut Vec<Sent>, ids: &[((u16, u16), (u16, u16))], usb: (u16, u
     Ok(())
 }
 
-fn finish(folder: &std::path::Path, recorded: &std::path::Path, marks: &[u64], what: &str, dpis: &[i64], usb: Option<(u16, u16)>) -> Res<(File, Vec<Vec<Message>>)> {
+fn finish(folder: &Path, recorded: &Path, marks: &[u64], what: &str, dpis: &[i64], usb: Option<(u16, u16)>) -> Res<(File, Vec<Vec<Message>>)> {
     sleep(1500);
     let read = read_recording(folder, recorded);
     let _ = std::fs::remove_dir_all(folder);
@@ -393,16 +424,16 @@ fn finish(folder: &std::path::Path, recorded: &std::path::Path, marks: &[u64], w
     if let Some(usb) = usb { only(&mut sent, &ids, usb)?; }
     sent.sort_by_key(|s| s.at);
     let (device, messages) = if what == "dpi" { find(&sent, marks, &|s| learn_dpi(s, dpis))? } else { find(&sent, marks, &|s| learn_colour(s).map(|(m, _)| m))? };
-    let max = if what == "dpi" { 255 } else { aligned(&sent, device, marks).and_then(|s| learn_colour(&s).ok()).map_or(255, |(_, top)| top) };
+    let max = if what == "dpi" { 255 } else { aligned(&sent, device, marks).and_then(|s| learn_colour(&s)).map_or(255, |(_, top)| top) };
     let (vid, pid) = ids.iter().find(|(d, _)| *d == device).map(|(_, id)| *id).ok_or("The helper could not tell which device it was")?;
     let here = crate::devices::list();
     let parts: Vec<_> = here.iter().filter(|d| d.vendor_id() == vid && d.product_id() == pid).collect();
     let name = parts.iter().find_map(|d| d.product_string().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)).unwrap_or("New device".into());
     let kind = if parts.iter().any(|d| d.usage_page() == 1 && d.usage() == 6) { "keyboard" } else if parts.iter().any(|d| d.usage_page() == 1 && d.usage() == 2) { "mouse" } else { "light" };
     // A file for the same device keeps what it had: lights and DPI are learned one at a time.
-    let mut file = devfile::files().into_iter().find(|f| f.vid == vid && f.pid == pid).unwrap_or(File {
+    let mut file = devfile::files().iter().find(|f| f.vid == vid && f.pid == pid).cloned().unwrap_or(File {
         name: name.chars().take(60).collect(), kind: kind.into(), vid, pid, usage_page: None, usage: None, interface: None,
-        colour: Vec::new(), max: 255, again: devfile::AGAIN, keys: Vec::new(), dpi: None, stored: false, checked: false, kept_as: String::new() });
+        colour: Vec::new(), max: 255, again: devfile::AGAIN, keys: Vec::new(), dpi: None, stored: false, checked: false, own: true, kept_as: String::new() });
     let tries = [changing(&messages), messages].into_iter().fold(Vec::new(), |mut all: Vec<Vec<Message>>, t| { if !all.contains(&t) { all.push(t); } all });
     if what == "dpi" {
         let (min, max) = (*dpis.iter().min().unwrap(), *dpis.iter().max().unwrap());
@@ -420,7 +451,7 @@ fn finish(folder: &std::path::Path, recorded: &std::path::Path, marks: &[u64], w
 fn with_zero(m: &Message) -> Message { Message { kind: m.kind, parts: [vec![Part::Byte(0)], m.parts.clone()].concat() } }
 
 /// Sends try number `n`: the test colour, or the lowest DPI. Answers whether the device took it.
-fn send_try(file: &File, messages: &[Message], what: &str, dpis: &[i64]) -> Res<(HidDevice, Vec<Message>)> {
+fn send_try(file: &File, messages: &[Message], dpis: &[i64]) -> Res<(HidDevice, Vec<Message>)> {
     let dpi = dpis.iter().copied().min().unwrap_or(0);
     let colours = vec![TEST; 2000];
     for form in [messages.to_vec(), messages.iter().map(with_zero).collect()] {
@@ -428,7 +459,7 @@ fn send_try(file: &File, messages: &[Message], what: &str, dpis: &[i64]) -> Res<
         let Ok(hid) = open_for(file, first, &build(first, &colours, dpi, file.max)) else { continue };
         let mut ok = true;
         for m in &form[1..] { if send_to(&hid, m, &build(m, &colours, dpi, file.max)).is_err() { ok = false; break; } }
-        if ok { let _ = what; return Ok((hid, form)); }
+        if ok { return Ok((hid, form)); }
     }
     Err("The device did not take the messages".into())
 }
@@ -437,7 +468,7 @@ fn send_try(file: &File, messages: &[Message], what: &str, dpis: &[i64]) -> Res<
 /// before anyone has seen the colour. It ends by itself when something else is shown.
 fn keep_lit(l: &mut Learning) {
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let Some(again) = l.file.as_ref().map(|f| f.again).filter(|a| *a < devfile::AGAIN && l.what != "dpi") else { return };
+    let Some(again) = l.file.as_ref().map(File::resend).filter(|a| *a < devfile::AGAIN && l.what != "dpi") else { return };
     let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     l.shown = number;
     spawn(move || loop {
@@ -453,27 +484,26 @@ fn keep_lit(l: &mut Learning) {
     });
 }
 
-fn next_try() {
-    let mut guard = lock(&NOW);
-    let Some(l) = guard.as_mut() else { return };
-    let Some(file) = l.file.clone() else { return };
-    while l.tried < l.tries.len() {
-        match send_try(&file, &l.tries[l.tried].clone(), &l.what, &l.dpis) {
-            Ok((hid, form)) => { l.tries[l.tried] = form; l.hid = Some(hid); l.phase = "try"; keep_lit(l); return; }
+/// While the phase is "trying". A device can take seconds to refuse, so nothing is locked while it is asked: the page wants to know how it goes.
+fn next_try(folder: &Path) {
+    let next = || of(folder, |l| Some((l.file.clone()?, l.tries.get(l.tried)?.clone(), l.dpis.clone())).filter(|_| l.phase == "trying")).flatten();
+    while let Some((file, messages, dpis)) = next() {
+        let sent = send_try(&file, &messages, &dpis);
+        of(folder, |l| match sent {
+            _ if l.phase != "trying" => {}
+            Ok((hid, form)) => { l.tries[l.tried] = form; l.hid = Some(hid); l.phase = "try"; keep_lit(l); }
             Err(_) => l.tried += 1,
-        }
+        });
     }
-    l.phase = "failed";
-    l.why = "KB.Setup could not change the device with what was learned. Its maker's program may still be running, or the device speaks in a way the helper cannot learn yet".into();
+    if of(folder, |l| l.phase) == Some("trying") { fail(folder, "KB.Setup could not change the device with what was learned. Its maker's program may still be running, or the device speaks in a way the helper cannot learn yet"); }
 }
 
 /// Yes or no to the question on the page.
 fn answer(yes: bool) -> Res<()> {
-    let phase = lock(&NOW).as_ref().map(|l| l.phase).ok_or("Nothing is being learned")?;
-    match (phase, yes) {
+    let mut g = lock(&NOW);
+    let l = g.as_mut().ok_or("Nothing is being learned")?;
+    match (l.phase, yes) {
         ("try", true) => {
-            let mut g = lock(&NOW);
-            let l = g.as_mut().unwrap();
             let chosen = l.tries[l.tried].clone();
             let file = l.file.as_mut().unwrap();
             if l.what == "dpi" {
@@ -485,8 +515,14 @@ fn answer(yes: bool) -> Res<()> {
             } else { file.colour = chosen; l.hid = None; l.phase = "stored"; }
             Ok(())
         }
-        ("try", false) => { if let Some(l) = lock(&NOW).as_mut() { l.tried += 1; l.hid = None; } next_try(); Ok(()) }
-        ("stored", yes) => { if let Some(l) = lock(&NOW).as_mut() { if let Some(f) = l.file.as_mut() { f.stored = yes; } l.phase = "ready"; } Ok(()) }
+        ("try", false) => {
+            (l.tried, l.hid, l.phase) = (l.tried + 1, None, "trying");
+            let folder = l.folder.clone();
+            drop(g);
+            next_try(&folder);
+            Ok(())
+        }
+        ("stored", yes) => { if let Some(f) = l.file.as_mut() { f.stored = yes; } l.phase = "ready"; Ok(()) }
         _ => Err("There is no question now".into()),
     }
 }
@@ -517,14 +553,14 @@ fn light_slot(l: &Learning) -> Res<()> {
 }
 
 fn map(id: &str) -> Res<()> {
-    let mut file = devfile::files().into_iter().find(|f| f.id() == id).ok_or("No such device file")?;
+    let mut file = devfile::file_of(id)?;
     if file.lights() < 2 { return Err("This device has one light only".into()); }
     stop();
     crate::app::app().engine.remove(id); // it gets no frames from the lights while this runs
     file.keys = vec![None; file.lights()];
     let first = file.colour.first().ok_or("No messages")?.clone();
     let hid = open_for(&file, &first, &build(&first, &[], 0, file.max))?;
-    let l = Learning { phase: "mapping", what: "keys".into(), file: Some(file), hid: Some(hid), touched: crate::util::now(), ..Default::default() };
+    let l = Learning { phase: "mapping", what: "keys".into(), file: Some(file), hid: Some(hid), touched: ticks(), ..Default::default() };
     light_slot(&l)?;
     keep_lit(lock(&NOW).insert(l));
     Ok(())
@@ -534,7 +570,7 @@ fn map(id: &str) -> Res<()> {
 fn key(code: &str) -> Res<()> {
     let mut g = lock(&NOW);
     let l = g.as_mut().filter(|l| l.phase == "mapping").ok_or("No keys are being mapped")?;
-    l.touched = crate::util::now();
+    l.touched = ticks();
     let code = code.trim();
     if code.is_empty() || code.len() > 30 || !code.chars().all(|c| c.is_ascii_alphanumeric()) { return Err("Unknown key".into()); }
     let file = l.file.as_mut().unwrap();
@@ -566,14 +602,17 @@ pub fn stop() {
 
 pub fn act(body: &Value) -> Res<()> {
     let words = |k: &str| body[k].as_str().unwrap_or("").to_string();
-    if let Some(l) = lock(&NOW).as_mut() { l.touched = now(); }
+    if let Some(l) = lock(&NOW).as_mut() { l.touched = ticks(); }
     match words("do").as_str() {
         "start" => {
             let id = |k: &str| u16::from_str_radix(&words(k), 16).ok();
             start(if words("what") == "dpi" { "dpi" } else { "lights" }, id("vid").zip(id("pid")).filter(|(vid, pid)| crate::hyperx::known(*vid, *pid).is_some()))
         }
         "done" => done(crate::state::whole(&body["dpi"])),
-        "closed" => { if lock(&NOW).as_ref().is_some_and(|l| l.phase == "close") { set("trying"); spawn(next_try); } Ok(()) }
+        "closed" => {
+            if let Some(l) = lock(&NOW).as_mut().filter(|l| l.phase == "close") { l.phase = "trying"; let folder = l.folder.clone(); spawn(move || next_try(&folder)); }
+            Ok(())
+        }
         "answer" => answer(body["yes"] == true),
         "save" => save(&words("name")),
         "map" => map(&words("id")),
@@ -584,19 +623,84 @@ pub fn act(body: &Value) -> Res<()> {
     }
 }
 
-/// Ends what someone walked away from, so that the keyboard gets its light back. What was mapped is kept.
+/// Ends what someone walked away from, so that the device gets its light back. What was mapped is kept.
 pub fn tidy() {
     let mut g = lock(&NOW);
     let Some(l) = g.as_mut() else { return };
-    let alone = now().saturating_sub(l.touched);
-    if l.phase == "mapping" && alone > 300_000 { let _ = end_mapping(l); }
-    if l.learning().is_some() && alone > 900_000 {
+    if l.phase == "mapping" && ticks().saturating_sub(l.touched) > 300_000 { let _ = end_mapping(l); }
+    if let Some(why) = l.over(ticks()).or_else(|| (l.phase == "step" && size_of(&l.recorded) > LARGEST).then_some(TOO_LARGE)) {
         let _ = std::fs::remove_dir_all(&l.folder);
-        (l.phase, l.why, l.hid) = ("failed", "Nothing was pressed for fifteen minutes, so the helper stopped".into(), None);
+        (l.phase, l.why, l.hid) = ("failed", why.into(), None);
     }
 }
 
 /// Whether this device's keys are being mapped, or it is being learned, so that the lights leave it alone.
 pub fn busy_with(id: &str) -> bool {
     lock(&NOW).as_ref().is_some_and(|l| l.phase == "mapping" && l.file.as_ref().is_some_and(|f| f.id() == id) || l.learning().is_some_and(|(vid, pid)| devfile::id_of(vid, pid) == id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_ends_what_nobody_goes_on_with() {
+        let at = |phase, usb| Learning { phase, usb, began: 1000, touched: 1000, ..Default::default() };
+        let (minute, hyperx) = (60_000, Some((0x0951, 0x16e6)));
+        // The recording has an end, also for someone who presses something all the time.
+        assert!(at("step", None).over(1000 + 10 * minute).is_none());
+        let slow = Learning { touched: 1000 + 10 * minute, ..at("step", None) };
+        assert!(slow.over(1001 + 10 * minute).unwrap().contains("ten minutes"));
+        assert!(RECORDS + 30_000 < 660_000, "before the recording takes itself away");
+        // Any device gets its light back, not only a HyperX keyboard.
+        for phase in ["close", "try", "trying"] { for usb in [None, hyperx] {
+            assert!(at(phase, usb).over(1000 + 15 * minute).is_none() && at(phase, usb).over(1001 + 15 * minute).is_some(), "{phase}");
+        } }
+        // What works already is not thrown away, but a keyboard that is dark meanwhile goes on.
+        for phase in ["stored", "ready"] { assert!(at(phase, None).over(u64::MAX).is_none() && at(phase, hyperx).over(u64::MAX).is_some(), "{phase}"); }
+        for phase in ["failed", "saved", "mapped"] { assert!(at(phase, None).over(u64::MAX).is_none() && at(phase, hyperx).over(u64::MAX).is_none(), "{phase}"); }
+        assert!(at("mapping", None).over(u64::MAX).is_none(), "it has an end of its own");
+    }
+
+    #[test]
+    fn a_path_that_cmd_would_change_is_not_used() {
+        assert!(!strange(r"C:\Program Files\USBPcap\USBPcapCMD.exe") && !strange(r"D:\Temp\it's & (more)"));
+        assert!(strange(r"C:\%PATH%\USBPcapCMD.exe") && strange("C:\\a\"b"));
+    }
+
+    /// One test, as there is one helper.
+    #[test]
+    fn a_recording_ends_by_itself_and_speaks_only_for_itself() {
+        let there = std::env::temp_dir().join(format!("kbsetup-test-learning-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&there);
+        let begin = |name: &str, marks: usize| {
+            let (folder, recorded) = (there.join(name), there.join(format!("{name} recorded")));
+            for f in [&folder, &recorded] { std::fs::create_dir_all(f).unwrap(); }
+            std::fs::write(recorded.join("stopped"), "").unwrap();
+            *lock(&NOW) = Some(Learning { phase: "step", what: "lights".into(), folder, recorded, marks: vec![now(); marks], began: ticks(), touched: ticks(), ..Default::default() });
+        };
+        let phase = || status()["phase"].clone();
+
+        // The first one ends with nothing in it, but another was begun while it was read.
+        begin("one", 4);
+        done(None).unwrap();
+        assert_eq!(phase(), "working");
+        begin("two", 1);
+        for _ in 0..50 { if !there.join("one").exists() { break; } sleep(100); }
+        sleep(300);
+        assert!(!there.join("one").exists() && phase() == "step", "{}", status());
+        // An answer to a question that nobody asked.
+        assert!(answer(true).is_err() && answer(false).is_err() && phase() == "step");
+
+        // Something else on USB sends a lot: it stops at once, and the recorder sees that its folder has gone.
+        tidy();
+        assert_eq!(phase(), "step");
+        std::fs::write(there.join("two recorded/USBPcap1.pcap"), vec![0; LARGEST as usize + 1]).unwrap();
+        tidy();
+        assert!(phase() == "failed" && status()["why"] == TOO_LARGE && !there.join("two").exists(), "{}", status());
+        // Between two looks it can grow more: then it is not read into memory.
+        assert_eq!(read_recording(&there.join("two"), &there.join("two recorded")).err(), Some(TOO_LARGE.to_string()));
+        stop();
+        std::fs::remove_dir_all(&there).unwrap();
+    }
 }

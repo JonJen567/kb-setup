@@ -132,7 +132,7 @@ fn when_a_device_that_stores_its_colours_is_written_to() {
 #[test]
 fn the_lights_show_a_timer() {
     let engine = engine::Engine::new(&json!({ "power": true, "effect": "static" }), Default::default());
-    let near = |after: i64, want: f64| { let dim = engine.dim((crate::util::now() as i64 + after * 1000) as u64); assert!((dim - want).abs() < 0.02, "{dim} and not {want}"); };
+    let near = |after: i64, want: f64| { let dim = engine.dim((crate::util::ticks() as i64 + after * 1000) as u64); assert!((dim - want).abs() < 0.02, "{dim} and not {want}"); };
     engine.count(0, 60);
     assert!(!engine.counting(), "nothing to take back");
     engine.count(600, 600);
@@ -149,9 +149,9 @@ fn the_lights_show_a_timer() {
     engine.set_away(true);
     near(0, 0.0);
     engine.set_away(false);
-    engine.settle(crate::util::now() + 1_200_500);
+    engine.settle(crate::util::ticks() + 1_200_500);
     assert!(engine.counting(), "not before it has blinked");
-    engine.settle(crate::util::now() + 1_202_000);
+    engine.settle(crate::util::ticks() + 1_202_000);
     assert!(!engine.counting() && engine.state()["power"] == true, "done, and the lights are on");
     engine.count(60, 60);
     engine.count(0, 60);
@@ -162,7 +162,7 @@ fn the_lights_show_a_timer() {
 fn a_dimming_starts_where_the_light_is() {
     let engine = engine::Engine::new(&json!({ "power": true, "effect": "static" }), Default::default());
     let minute = 60_000;
-    let near = |at: u64, want: f64| { let dim = engine.dim(crate::util::now() + at); assert!((dim - want).abs() < 0.02, "{dim} and not {want}"); };
+    let near = |at: u64, want: f64| { let dim = engine.dim(crate::util::ticks() + at); assert!((dim - want).abs() < 0.02, "{dim} and not {want}"); };
     engine.start_ramp(true, 10);
     near(minute, 0.1);
     engine.dim_out(10); // the sunrise has only just begun
@@ -326,7 +326,7 @@ fn it_fits_anyones_desk() {
 fn a_light_can_show_itself() {
     let engine = engine::Engine::new(&json!({}), Default::default());
     engine.blink("devices/keyboard");
-    let now = util::now();
+    let now = util::ticks();
     assert_eq!(engine.blinking("devices/mouse", now), None);
     assert_eq!([0, 800, 1500, 2300, 3000].map(|later| engine.blinking("devices/keyboard", now + later)), [Some(true), Some(false), Some(true), Some(false), None]);
 }
@@ -763,4 +763,122 @@ fn the_report_tells_nothing_about_who_asks() {
     assert_eq!(report::end_of(b"first Annas\nsecond\nthird", 18), "second\nthird");
     assert_eq!(report::end_of("ø\nå".as_bytes(), 4), "å");
     assert_eq!(report::end_of(b"all", 18), "all");
+}
+
+/// How much of one processor core this program has used so far, in milliseconds.
+fn used() -> f64 {
+    use windows::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentProcess, GetProcessTimes}};
+    let mut t = [FILETIME::default(); 4];
+    let [made, ended, inside, own] = &mut t;
+    unsafe { GetProcessTimes(GetCurrentProcess(), made, ended, inside, own).unwrap() };
+    [t[2], t[3]].iter().map(|t| ((t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64) as f64 / 10_000.0).sum()
+}
+
+/// What the lights cost, to compare before and after a change: cargo test what_the_lights_cost -- --ignored --nocapture
+#[test]
+#[ignore]
+fn what_the_lights_cost() {
+    use std::sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex};
+    struct Counts(Arc<AtomicU64>);
+    impl engine::Device for Counts {
+        fn connect(&mut self) -> util::Res<()> { Ok(()) }
+        fn send(&mut self, _: &[color::Rgb]) -> util::Res<()> { self.0.fetch_add(1, Relaxed); Ok(()) }
+    }
+    for (what, saved) in [("off", json!({ "power": false })), ("one colour", json!({ "power": true, "effect": "static" })), ("moving", json!({ "power": true, "effect": "wave" }))] {
+        let engine = engine::Engine::new(&saved, Arc::new(live::Live::default()));
+        let sent = Arc::new(AtomicU64::new(0));
+        let desk = [(23, 80, 5000), (1, 60, 3000), (1, 250, 30000), (1, 50, 3000), (24, 50, 3000), (24, 50, 3000), (48, 50, 1000), (1, 150, 10000)];
+        for (n, (places, interval, again)) in std::iter::repeat_n(desk, 10).flatten().enumerate() { // ten desks, as one costs too little to measure
+            let info = engine::Info::new(&format!("lamp{n}"), "Lamp", (0..places).map(|i| i as f64 / places as f64).collect(), interval, again);
+            engine.add(Arc::new(Mutex::new(info)), Box::new(Counts(sent.clone())));
+        }
+        util::sleep(1500);
+        let (before, frames) = (used(), sent.load(Relaxed));
+        util::sleep(10_000);
+        println!("{what}: {:.2} ms of a core each second for one desk, {:.1} messages a second", (used() - before) / 100.0, (sent.load(Relaxed) - frames) as f64 / 100.0);
+        engine.stop();
+    }
+}
+
+/// A stand-in for a light: it notes what happens to it, and when. `slow`: ms it takes to say goodbye. `faults`: how often it breaks down first.
+struct Stand { name: &'static str, seen: Notes, slow: u64, faults: u32 }
+type Notes = std::sync::Arc<std::sync::Mutex<Vec<(u64, String)>>>;
+impl Stand {
+    fn note(&self, what: &str) { util::lock(&self.seen).push((util::ticks(), format!("{} {what}", self.name))); }
+}
+impl engine::Device for Stand {
+    fn connect(&mut self) -> util::Res<()> { self.note("connects"); Ok(()) }
+    fn holds(&mut self, _: bool) { self.note("looks"); }
+    fn send(&mut self, colors: &[color::Rgb]) -> util::Res<()> {
+        if self.faults > 0 { self.faults -= 1; panic!("a fault that the test makes"); }
+        self.note(&format!("shows {}", colors[0][0].round()));
+        Ok(())
+    }
+    fn release(&mut self) -> util::Res<()> { util::sleep(self.slow); self.note("says goodbye"); Ok(()) }
+}
+fn stands(n: u64, seen: &Notes, slow: u64, faults: u32) -> (std::sync::Arc<std::sync::Mutex<engine::Info>>, Box<Stand>) {
+    let names = ["first", "second"];
+    (std::sync::Arc::new(std::sync::Mutex::new(engine::Info::new("lamp", "Lamp", vec![0.5], 50, 400))), Box::new(Stand { name: names[n as usize], seen: seen.clone(), slow, faults }))
+}
+fn wait_for(what: impl Fn() -> bool) { for _ in 0..800 { if what() { return; } util::sleep(10); } panic!("waited too long"); }
+
+#[test]
+fn a_light_at_rest_does_little_and_still_answers_at_once() {
+    let engine = engine::Engine::new(&json!({ "power": true, "effect": "static", "color": "#ff0000", "brightness": 100 }), Default::default());
+    let seen = Notes::default();
+    let (info, device) = stands(0, &seen, 0, 0);
+    engine.add(info, device);
+    let count = |what: &str| util::lock(&seen).iter().filter(|(_, s)| s.contains(what)).count();
+    wait_for(|| count("shows") > 0);
+    util::sleep(300);
+    let (looks, shows) = (count("looks"), count("shows"));
+    util::sleep(2000);
+    // Forty times without the rest. The same colours still go out as often as this light needs them.
+    let (looks, shows) = (count("looks") - looks, count("shows") - shows);
+    assert!(looks <= 12 && (3..=6).contains(&shows), "looked {looks} times, sent {shows} times");
+    for n in 0..5u64 {
+        util::sleep(130 + n * 37); // somewhere in its rest
+        let (color, want) = if n % 2 == 0 { ("#0000ff", "shows 0") } else { ("#ff0000", "shows 255") };
+        let at = util::ticks();
+        engine.set(false, |s| { let mut s = s.clone(); s["color"] = color.into(); Ok(s) }).unwrap();
+        wait_for(|| util::lock(&seen).iter().any(|(t, s)| *t >= at && s.ends_with(want)));
+        let took = util::lock(&seen).iter().find(|(t, s)| *t >= at && s.ends_with(want)).unwrap().0 - at;
+        assert!(took < 120, "{took} ms");
+    }
+    // A light that shows itself: at once, and it goes on by itself. It is blue now, and white and dark in turn meanwhile.
+    let at = util::ticks();
+    engine.blink("devices/lamp");
+    util::sleep(1000);
+    let after: Vec<(u64, String)> = util::lock(&seen).iter().filter(|(t, s)| *t >= at && s.contains("shows")).map(|(t, s)| (t - at, s.clone())).collect();
+    let lit = after.iter().position(|(_, s)| s.ends_with("255")).unwrap();
+    assert!(after[lit].0 < 120 && after[lit..].iter().any(|(_, s)| s.ends_with("shows 0")), "{after:?}");
+    engine.stop();
+}
+
+#[test]
+fn a_light_that_is_replaced_says_goodbye_first() {
+    let engine = engine::Engine::new(&json!({ "power": true, "effect": "static" }), Default::default());
+    let seen = Notes::default();
+    let (info, device) = stands(0, &seen, 300, 0);
+    engine.add(info, device);
+    wait_for(|| util::lock(&seen).iter().any(|(_, s)| s.contains("shows")));
+    engine.remove("lamp");
+    let (info, device) = stands(1, &seen, 0, 0);
+    engine.add(info, device);
+    wait_for(|| util::lock(&seen).iter().any(|(_, s)| s.contains("second shows")) && util::lock(&seen).iter().any(|(_, s)| s.contains("goodbye")));
+    let order: Vec<String> = util::lock(&seen).iter().map(|(_, s)| s.clone()).filter(|s| s == "first says goodbye" || s.starts_with("second")).collect();
+    assert_eq!(order[..2], ["first says goodbye", "second connects"]);
+    engine.stop();
+}
+
+#[test]
+fn a_fault_in_one_driver_is_seen_and_gets_over() {
+    let engine = engine::Engine::new(&json!({ "power": true, "effect": "static" }), Default::default());
+    let seen = Notes::default();
+    let (info, device) = stands(0, &seen, 0, 1);
+    engine.add(info, device);
+    wait_for(|| engine.entries().iter().any(|e| util::lock(&e.status).status == "unavailable"));
+    assert!(!engine.connected("lamp"));
+    wait_for(|| engine.connected("lamp"));
+    engine.stop();
 }

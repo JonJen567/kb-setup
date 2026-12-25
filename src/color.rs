@@ -22,6 +22,12 @@ pub fn hue_to_rgb(turns: f64) -> Rgb {
     [[255.0, x, 0.0], [x, 255.0, 0.0], [0.0, 255.0, x], [0.0, x, 255.0], [x, 0.0, 255.0], [255.0, 0.0, x]][h as usize % 6]
 }
 
+/// The other way: where a colour is on the circle, from 0 to 6. `max` is its strongest part, and `span` how much more that is than its weakest.
+#[inline]
+pub fn sixths([r, g, b]: &Rgb, max: f64, span: f64) -> f64 {
+    if span == 0.0 { 0.0 } else if max == *r { ((g - b) / span + 6.0) % 6.0 } else if max == *g { (b - r) / span + 2.0 } else { (r - g) / span + 4.0 }
+}
+
 pub fn scale(rgb: Rgb, k: f64) -> Rgb { rgb.map(|c| round(c * k)) }
 pub fn mix(a: Rgb, b: Rgb, k: f64) -> Rgb { std::array::from_fn(|i| round(a[i] + (b[i] - a[i]) * k)) }
 

@@ -1,5 +1,4 @@
-// Colour and effect maths. Shared by the service and the page, so the on-screen
-// preview computes exactly what the hardware is sent.
+// Colour and effect maths, for the preview on the page. src/color.rs computes the same for the lights: change both together.
 (function (root) {
   const EFFECTS = ['static', 'breathe', 'candle', 'cycle', 'wave', 'blend', 'music', 'screen', 'movie'];
   const USES_COLOR = ['static', 'breathe', 'candle'];
@@ -149,36 +148,7 @@
     return mix(color, color.map((_, c) => all.reduce((sum, one) => sum + one[c], 0) / 5), behind);
   }
 
-  // Screen averages come out dull and dark: lift the colour away from grey and brighten it.
-  // `richness` above 1 strengthens the colour; `lift` below 1 brightens dark pictures.
-  function vivid(rgb, richness = 1.7, lift = 0.5) {
-    const grey = (rgb[0] + rgb[1] + rgb[2]) / 3;
-    const rich = rgb.map((c) => Math.max(0, grey + (c - grey) * richness));
-    const max = Math.max(...rich);
-    if (max < 4) return [0, 0, 0];
-    const gain = (255 * Math.min(1, max / 255) ** lift) / max;
-    return rich.map((c) => Math.min(255, Math.round(c * gain)));
-  }
-
-  // sRGB to the CIE xy + brightness pair Hue expects.
-  function rgbToHue(rgb) {
-    const max = Math.max(...rgb);
-    if (max === 0) return { xy: null, level: 0 };
-    const [r, g, b] = rgb.map((c) => {
-      const v = c / max;
-      return v > 0.04045 ? ((v + 0.055) / 1.055) ** 2.4 : v / 12.92;
-    });
-    const X = r * 0.4124 + g * 0.3576 + b * 0.1805;
-    const Y = r * 0.2126 + g * 0.7152 + b * 0.0722;
-    const Z = r * 0.0193 + g * 0.1192 + b * 0.9505;
-    const sum = X + Y + Z;
-    const round = (v) => Math.round(v * 1e4) / 1e4;
-    return { xy: { x: round(X / sum), y: round(Y / sum) }, level: max / 255 };
-  }
-
-  const api = {
-    EFFECTS, USES_COLOR, USES_PALETTE, USES_SPEED, USES_INTENSITY, FOLLOWS_SCREEN, hexToRgb, hueToRgb, hsToHex, hexToHs, period, paletteAt,
-    look, colorAt, spots, along, colorOnMap, scale, mix, vivid, rgbToHue,
+  root.Color = {
+    EFFECTS, USES_COLOR, USES_PALETTE, USES_SPEED, USES_INTENSITY, FOLLOWS_SCREEN, hexToRgb, hsToHex, hexToHs, look, colorAt, spots, colorOnMap, scale, mix,
   };
-  if (typeof module !== 'undefined') module.exports = api; else root.Color = api;
 })(this);

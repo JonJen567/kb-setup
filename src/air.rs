@@ -4,13 +4,12 @@
 //! names: JSON over UDP 7000, as described by the "gree-remote" project. Plugs: Shelly and Tasmota. All others: Home Assistant.
 //! The first-generation Blauberg fan has a driver of its own, in fan.rs.
 use crate::home::Home;
-use crate::util::{base64, from_base64, is_home_ip, lock, now, text, Res};
+use crate::util::{base64, from_base64, hear, is_home_ip, lock, text, ticks, Res};
 use crate::web::local;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 const FRESH: u64 = 2500;
 
@@ -113,9 +112,9 @@ impl Air {
 
     fn look(&self, unit: &Value, fresh: u64) -> Res<Value> {
         let id = unit["id"].as_str().unwrap_or("").to_string();
-        if let Some((at, answer)) = lock(&self.seen).get(&id) { if now().saturating_sub(*at) < fresh { return answer.clone(); } }
+        if let Some((at, answer)) = lock(&self.seen).get(&id) { if ticks().saturating_sub(*at) < fresh { return answer.clone(); } }
         let answer = read(unit, &self.home);
-        lock(&self.seen).insert(id, (now(), answer.clone()));
+        lock(&self.seen).insert(id, (ticks(), answer.clone()));
         answer
     }
 
@@ -123,7 +122,7 @@ impl Air {
     pub fn asked(&self) -> Vec<(Value, bool)> {
         let units = lock(&self.units).clone();
         let seen = lock(&self.seen);
-        units.into_iter().filter_map(|u| { let (at, answer) = seen.get(u["id"].as_str()?)?; (now() < at + 120_000).then_some((u, answer.is_ok())) }).collect()
+        units.into_iter().filter_map(|u| { let (at, answer) = seen.get(u["id"].as_str()?)?; (ticks() < at + 120_000).then_some((u, answer.is_ok())) }).collect()
     }
 
     /// Every unit with how it is now, all asked at the same time.
@@ -147,7 +146,7 @@ impl Air {
         let mut status = status;
         status[&key] = value;
         if key == "mode" { status["on"] = true.into(); }
-        lock(&self.seen).insert(id.into(), (now() + 2000, Ok(status)));
+        lock(&self.seen).insert(id.into(), (ticks() + 2000, Ok(status)));
         Ok(())
     }
 }
@@ -227,11 +226,9 @@ impl Gree {
     }
     fn send(ip: &str, port: u16, message: &Value) -> Res<Value> {
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(text)?;
-        socket.set_read_timeout(Some(Duration::from_millis(900))).map_err(text)?;
-        let mut buf = [0u8; 4096];
         for _ in 0..3 {
             socket.send_to(message.to_string().as_bytes(), (ip, port)).map_err(text)?;
-            if let Ok((n, from)) = socket.recv_from(&mut buf) { if from.ip().to_string() == ip { return serde_json::from_slice(&buf[..n]).map_err(text); } }
+            if let Some(answer) = hear(&socket, ip, 900, |b| Some(serde_json::from_slice(b).map_err(text)))? { return answer; }
         }
         Err("The air conditioner does not answer".into())
     }

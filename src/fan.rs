@@ -5,11 +5,10 @@
 //!   from the fan:  "master", then pairs of field number and value
 use crate::search::{fan_addresses, Patience};
 use crate::state::whole;
-use crate::util::{is_ipv4, lock, now, sleep, text, Res};
+use crate::util::{hear, is_ipv4, lock, sleep, text, ticks, Res};
 use serde_json::{json, Map, Value};
 use std::net::UdpSocket;
 use std::sync::Mutex;
-use std::time::Duration;
 
 pub const PORT: u16 = 4000;
 const POLL: u64 = 5000;
@@ -83,17 +82,7 @@ impl Fan {
         let socket = UdpSocket::bind("0.0.0.0:0").map_err(text)?;
         socket.send_to(data, (ip.as_str(), self.port)).map_err(text)?;
         if !wants_answer { return Ok(Value::Null); }
-        let until = now() + 1500;
-        let mut buf = [0u8; 2048];
-        while now() < until {
-            socket.set_read_timeout(Some(Duration::from_millis(until.saturating_sub(now()).max(1)))).map_err(text)?;
-            match socket.recv_from(&mut buf) {
-                Ok((n, from)) if from.ip().to_string() == ip => return parse(&buf[..n]),
-                Ok(_) => {}
-                Err(_) => sleep(20), // nothing yet, or Windows says nobody listens there
-            }
-        }
-        Err(format!("The fan does not answer at {ip}"))
+        hear(&socket, &ip, 1500, |answer| Some(parse(answer)))?.unwrap_or_else(|| Err(format!("The fan does not answer at {ip}")))
     }
 
     fn read(&self) -> Res<Value> {
@@ -155,7 +144,7 @@ impl Fan {
             if !lock(&self.ip).is_empty() {
                 let answers = { let _turn = lock(&self.turn); self.read().is_ok() };
                 silent = if answers { 0 } else { silent + 1 };
-                if answers { patience = Patience::default(); } else if silent >= 3 && patience.is_up(now()) && self.find_again(&fan_addresses()) { crate::app::save(); }
+                if answers { patience = Patience::default(); } else if silent >= 3 && patience.is_up(ticks()) && self.find_again(&fan_addresses()) { crate::app::save(); }
             }
             sleep(POLL);
         }

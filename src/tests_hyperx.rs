@@ -151,3 +151,44 @@ fn only_the_chosen_keyboard_is_learned() {
     assert!(learn::only(&mut vec![s((1, 5))], &ids, (0x0951, 0x16e5)).unwrap_err().contains("does not have this keyboard"));
     assert!(!learn::busy_with("dev-095116e6"));
 }
+
+/// Four steps of eight seconds in which the program sends a frame every `period` ms. In each step the last one is cut off on its way.
+fn now_and_then(model: &Model, period: u64) -> (Vec<Sent>, Vec<u64>) {
+    let (places, messages) = model.plan();
+    let mut sent = Vec::new();
+    for step in 0..4u64 {
+        let end = 9001 + step * 8000;
+        for round in (0..6000 / period).rev() {
+            for (n, m) in messages.iter().enumerate() { sent.push(Sent { at: end - round * period + n as u64 * 3, device: (1, 5), kind: m.kind, bytes: build(m, &vec![COLOURS[step as usize]; places.len()], 0, 255) }); }
+        }
+        sent.retain(|s| s.at < end + 2 || s.at >= end + 8000);
+    }
+    (sent, vec![1003, 9003, 17003, 25003, 33003])
+}
+
+#[test]
+fn the_helper_sees_colours_that_are_sent_now_and_then() {
+    for model in MODELS {
+        for period in [450, 500, 1000, 2000] {
+            let (sent, marks) = now_and_then(model, period);
+            let (_, learned) = learn::find(&sent, &marks, &|s| learn::learn_colour(s).map(|(m, _)| m)).unwrap_or_else(|e| panic!("{} every {period} ms: {e}", model.name));
+            assert_eq!((learned.len(), learn::again(&sent, (1, 5), &marks)), (model.plan().1.len(), Some(period)), "{}", model.name);
+        }
+        // Whatever was seen, the keyboard gets its colours as often as from our own driver.
+        for (vid, pid) in model.ids {
+            let file = |vid: u16, again: u64| crate::devfile::File::from_json(&json!({ "format": 1, "name": "a", "kind": "keyboard", "vid": format!("{vid:04x}"), "pid": format!("{pid:04x}"), "again": again, "colour": ["output: {rgb:0}"] })).unwrap().resend();
+            assert_eq!((file(*vid, 3000), file(*vid, 50), file(0x1234, 3000)), (model.again, 50, 3000), "{}", model.name);
+        }
+    }
+}
+
+#[test]
+fn the_helper_says_what_was_wrong() {
+    let s = |at: u64, device: u16, bytes: &[u8]| Sent { at, device: (1, device), kind: Kind::Output, bytes: bytes.to_vec() };
+    let learn = |sent: &[Sent]| learn::find(sent, &[1000, 3000, 5000, 7000, 9000], &|s| learn::learn_colour(s).map(|(m, _)| m)).unwrap_err();
+    let steps = |device: u16, lengths: [usize; 4]| -> Vec<Sent> { lengths.iter().enumerate().flat_map(|(step, n)| (0..*n).map(move |i| (step, i))).map(|(step, i)| s(2000 + step as u64 * 2000 + i as u64, device, &[i as u8, step as u8 * 7])).collect() };
+    assert!(learn(&[]).starts_with("Nothing was sent") && learn(&steps(5, [2, 2, 0, 2])).starts_with("Nothing was sent"));
+    assert!(learn(&steps(5, [2, 2, 2, 3])).starts_with("Something was sent in every step"));
+    // What is known about one device is not hidden by another, in either order.
+    for (a, b) in [(4, 6), (6, 4)] { assert!(learn(&[steps(a, [2; 4]), steps(b, [2, 2, 2, 3])].concat()).starts_with("A byte changed")); }
+}

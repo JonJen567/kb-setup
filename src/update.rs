@@ -1,11 +1,11 @@
 //! New versions, for a copy that was installed with setup.ps1. tools\release.ps1 makes them and signs them with a key that only
 //! its maker has, so a version from anyone else is refused, wherever it comes from.
-use crate::util::{from_base64, lock, sleep, text, Res};
+use crate::util::{from_base64, lock, sleep, spawn, text, Res};
 use crate::{app::app, web};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -72,9 +72,7 @@ impl Updates {
     /// Looks by itself now and then. Being offline is nothing to complain about.
     pub fn run(&self) {
         if !Self::possible() { return; }
-        // Left behind by setup.ps1 when it had to put the old version back.
-        let failed = app().root.join("update\\error.txt");
-        if let Ok(why) = std::fs::read_to_string(&failed) { *lock(&self.error) = Some(format!("The update did not work, so the old version is back. {}", why.trim_start_matches('\u{feff}').trim())); let _ = std::fs::remove_file(&failed); }
+        if let Some(why) = failed(&app().root) { *lock(&self.error) = Some(why); }
         sleep(5000);
         loop {
             let looked = self.look();
@@ -110,9 +108,24 @@ impl Updates {
         let setup = folder.join("KB.Setup\\app\\setup.ps1");
         if !unpacked.success() || !setup.exists() { return Err("The update could not be unpacked".into()); }
         hidden(&system.join("WindowsPowerShell\\v1.0\\powershell.exe"), &app().root).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(setup)
-            .arg("-Target").arg(&app().root).args(["-Port", &app().port.to_string(), "-Update", &offer.version]).spawn().map_err(text)?;
-        Ok(())
+            .arg("-Target").arg(&app().root).args(["-Port", &app().port.to_string(), "-Update", &offer.version]).spawn().map_err(text)
+            .map(|setup| { spawn(move || app().updates.wait_for(setup, &app().root)); })
     }
+
+    /// setup.ps1 stops this program before it replaces anything. So when it has ended and this program still runs, nothing came of the update.
+    fn wait_for(&self, mut setup: Child, root: &Path) {
+        let _ = setup.wait();
+        *lock(&self.error) = Some(failed(root).unwrap_or_else(|| "The update could not start. A virus scanner or a rule on this PC may have stopped it".into()));
+        *lock(&self.busy) = false;
+    }
+}
+
+/// Left behind by setup.ps1 when it had to put the old version back.
+fn failed(root: &Path) -> Option<String> {
+    let file = root.join("update\\error.txt");
+    let why = std::fs::read_to_string(&file).ok()?;
+    let _ = std::fs::remove_file(&file);
+    Some(format!("The update did not work, so the old version is back. {}", why.trim_start_matches('\u{feff}').trim()))
 }
 
 fn check(zip: &[u8], offer: &Offer) -> Res<()> {
@@ -150,6 +163,23 @@ mod tests {
         assert!(read_offer(file.as_bytes(), KEY).is_err());
         assert!(read_offer(b"{}", KEY).is_err());
         assert!(read_offer(b"<html>", KEY).is_err());
+    }
+
+    /// A small program that ends by itself stands in for setup.ps1.
+    #[test]
+    fn an_update_that_comes_to_nothing_can_be_tried_again() {
+        let root = std::env::temp_dir().join(format!("kbsetup-update-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("update")).unwrap();
+        let system = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+        let ended = |u: &Updates| { u.wait_for(hidden(&system.join("cmd.exe"), &root).args(["/c", "exit 1"]).spawn().unwrap(), &root); (*lock(&u.busy), lock(&u.error).clone().unwrap()) };
+        let u = Updates { busy: Mutex::new(true), ..Updates::default() };
+        let (busy, error) = ended(&u);
+        assert!(!busy && error.starts_with("The update could not start"), "{error}");
+        *lock(&u.busy) = true;
+        std::fs::write(root.join("update\\error.txt"), "\u{feff}The disk is full.\r\n").unwrap();
+        assert_eq!(ended(&u), (false, "The update did not work, so the old version is back. The disk is full.".to_string()));
+        assert!(!root.join("update\\error.txt").exists(), "told once");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

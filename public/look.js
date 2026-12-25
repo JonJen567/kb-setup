@@ -1,6 +1,6 @@
 // How the page looks and where its cards are. Everything chosen here is kept in data.view, and only what differs from the
 // standard: { theme, accent, corners, size, menu, motion, start, away: [pages], cards: { 'lights.left': [cards] }, hidden: [cards], columns: { page } }.
-const LIGHT_THEMES = ['Pearl', 'Frost', 'Sand', 'Sakura', 'Mint', 'Lavender', 'Peach', 'Paper'];
+const LIGHT_THEMES = ['Pearl', 'Frost', 'Sand', 'Sakura', 'Mint', 'Lavender', 'Peach', 'Paper'];   // the only list of them: style.css goes by data-light
 const FEATURED = ['Midnight', 'Black', 'Graphite', 'Ocean', 'Pearl', 'Frost'];   // shown first; the chosen one always shows
 const THEMES = ['Midnight', 'Black', 'Graphite', 'Ocean', 'Forest', 'Plum', 'Ember', 'Synthwave', 'Neon', 'Aurora', 'Sunset', 'Galaxy', 'Matrix', 'Crimson', 'Royal', 'Arctic', 'Coffee', 'Onyx', 'Lagoon', 'Dusk', 'Storm', 'Venom', ...LIGHT_THEMES];
 // The accent of a theme that has one of its own. The others follow the lights.
@@ -134,13 +134,14 @@ function readCards() {
 
 function dress() {
   const { theme, accent, corners = '', size = '', menu = '', motion = '' } = data.view;
-  const look = { theme: THEMES.includes(theme) ? theme : THEMES[0], corners, size, menu, motion };
+  const look = { theme: THEMES.includes(theme) ? theme : THEMES[0], light: lightMark(theme), corners, size, menu, motion };
   const root = document.documentElement;
   for (const [k, v] of Object.entries(look)) if (root.dataset[k] !== v) root.dataset[k] = v;
   const kept = JSON.stringify(look);
   if (localStorage.look !== kept) localStorage.look = kept; // so that the page opens in it
   return accent ? ACCENTS.find(([name]) => name === accent)?.[1] : OWN_ACCENTS[look.theme];
 }
+const lightMark = (theme) => (LIGHT_THEMES.includes(theme) ? 'yes' : '');
 const lightPage = () => LIGHT_THEMES.includes(data.view.theme);
 
 function chooser(id, list, now, pick) {
@@ -151,10 +152,11 @@ function chooser(id, list, now, pick) {
 $('themesMore').onclick = () => { $('themes').classList.toggle('few'); renderLook(); };
 
 function renderLook() {
+  if (!shows('look')) return;
   const { view } = data;
   if (!$('themes').children.length) {
     $('themes').append(...THEMES.map((name) => el('button', { type: 'button', data: { pick: name }, onclick: () => changeView({ theme: name === THEMES[0] ? '' : name }) },
-      el('span', { className: 'sample', data: { theme: name }, aria: { hidden: true } }, el('i'), el('i'), el('i')), name)));
+      el('span', { className: 'sample', data: { theme: name, light: lightMark(name) }, aria: { hidden: true } }, el('i'), el('i'), el('i')), name)));
     $('accents').append(...[['', ''], ['Lights', ''], ...ACCENTS].map(([name, color]) => {
       const says = { '': 'The theme’s own', Lights: 'Follows your lights' }[name] || name;
       const b = el('button', { type: 'button', className: `swatch ${{ '': 'own', Lights: 'rainbow' }[name] || ''}`, title: says, aria: { label: says }, data: { accent: name }, onclick: () => changeView({ accent: name }) });

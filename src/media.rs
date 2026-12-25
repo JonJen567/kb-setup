@@ -108,9 +108,17 @@ impl Media {
         }).collect())
     }
 
+    /// The slider inside a program's player from 0 to 1, or none while it can't be moved. Looks again soon when the last look is old.
+    pub fn inside(&self, program: &str) -> Option<f64> {
+        self.spotify.read_soon();
+        self.levels().into_iter().find(|(name, _)| *name == program).map(|(_, v)| v as f64 / 100.0)
+    }
+
+    /// For the game modes. A program that is muted stays muted.
     pub fn set(&self, program: &str, level: f64) -> Res<()> {
         let done = self.set_inside(&json!((level * 100.0).round() as i64), Some(program))?;
-        self.sound.set(&json!({ "program": program, "level": if done.is_empty() { level } else { 1.0 } }))
+        self.sound.ready()?; // a slow player takes longer than the mixer waits for the next question
+        self.sound.set_level(program, if done.is_empty() { level } else { 1.0 })
     }
 }
 
@@ -134,4 +142,20 @@ mod tests {
         assert_eq!(y.set(10), Err("YouTube did not answer".into()));
         assert_eq!(y.volume(), None);
     }
+
+    /// The mixer stops when nobody has asked for a while, and Spotify may take longer than that to answer.
+    #[test]
+    fn a_slow_player_does_not_break_off_a_change() {
+        let (spotify, _) = crate::spotify::tests::fake(json!({ "clientId": "c", "refresh": "r" }), |method, _, _| {
+            if method == "PUT" { sleep(3 * crate::sound::tests::QUIET); }
+            (200, json!({ "access_token": "a", "expires_in": 3600, "device": { "type": "Computer", "volume_percent": 80 } }))
+        });
+        let m = Media { sound: crate::sound::tests::stand_in("Spotify", 1.0, true), spotify, youtube: YouTube::new() };
+        assert!(same(&m.heard().unwrap(), "Spotify", 0.8));
+        assert_eq!((m.inside("Spotify"), m.inside("chrome")), (Some(0.8), None));
+        m.set("Spotify", 0.4).unwrap();
+        assert!(same(&m.heard().unwrap(), "Spotify", 0.4));
+        assert_eq!(m.sound.ready().unwrap()["programs"][0]["mute"], true, "and what was muted stays muted");
+    }
+    fn same(heard: &[(String, f64, f64)], program: &str, level: f64) -> bool { heard.len() == 1 && heard[0].0 == program && (heard[0].1 - level).abs() < 1e-9 }
 }

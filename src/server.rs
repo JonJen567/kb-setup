@@ -34,7 +34,12 @@ fn page(path: &str) -> Option<(&'static [u8], &'static str)> {
     })
 }
 
-struct Request { method: String, path: String, host: String, origin: String, keep: bool, body: Vec<u8> }
+struct Request { method: String, path: String, host: String, origin: String, foreign: bool, keep: bool, body: Vec<u8> } // foreign: another website asks, says the browser
+impl Request {
+    fn for_extension(&self) -> bool { self.path == "/api/youtube" || self.path.starts_with("/api/youtube/") }
+    /// Another website cannot read an answer, but some take a while to make, and could be asked for again and again.
+    fn not_for_them(&self) -> bool { self.foreign && self.path.starts_with("/api/") && !self.for_extension() }
+}
 
 /// Reads one request. None when the browser closed the connection or sent nonsense.
 fn read(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Request> {
@@ -48,13 +53,14 @@ fn read(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<Request> {
     buf.drain(..end + 4);
     let mut lines = head.split("\r\n");
     let mut first = lines.next()?.split(' ');
-    let mut r = Request { method: first.next()?.into(), path: first.next()?.into(), host: String::new(), origin: String::new(), keep: true, body: Vec::new() };
+    let mut r = Request { method: first.next()?.into(), path: first.next()?.into(), host: String::new(), origin: String::new(), foreign: false, keep: true, body: Vec::new() };
     let mut size = 0;
     for (name, value) in lines.filter_map(|l| l.split_once(':')) {
         let value = value.trim();
         match name.to_ascii_lowercase().as_str() {
             "host" => r.host = value.into(),
             "origin" => r.origin = value.into(),
+            "sec-fetch-site" => r.foreign = value.eq_ignore_ascii_case("cross-site"),
             "connection" => r.keep = !value.eq_ignore_ascii_case("close"),
             "content-length" => size = value.parse().ok()?,
             "transfer-encoding" => return None, // browsers never use it here
@@ -110,6 +116,7 @@ fn answer(r: &Request, stream: &TcpStream) -> Reply {
     let ours = |origin: &str| origin == format!("http://127.0.0.1:{}", a.port) || origin == format!("http://localhost:{}", a.port);
     // Other websites open in a browser must not be able to drive the lights.
     if !ours(&format!("http://{}", r.host)) { return failed(403, "Wrong host"); }
+    if r.not_for_them() { return failed(403, "Wrong website"); }
     if r.method == "GET" {
         if let Some(query) = r.path.strip_prefix("/spotify/callback?") {
             let value = |key: &str| query.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| unescape(v));
@@ -123,8 +130,7 @@ fn answer(r: &Request, stream: &TcpStream) -> Reply {
         return match look_up(&r.path) { Some(body) => json_reply(200, &body), None => failed(404, "Not found") };
     }
     if r.method != "POST" { return failed(404, "Not found"); }
-    let from_extension = r.path == "/api/youtube" || r.path.starts_with("/api/youtube/");
-    if if from_extension { r.origin != EXTENSION } else { !ours(&r.origin) } { return failed(403, "Wrong origin"); }
+    if if r.for_extension() { r.origin != EXTENSION } else { !ours(&r.origin) } { return failed(403, "Wrong origin"); }
     let body = if r.body.is_empty() { json!({}) } else { serde_json::from_slice(&r.body).unwrap_or_default() };
     if !body.is_object() { return failed(400, "Expected an object"); }
     if r.path == "/api/youtube/wait" { return json_reply(200, &a.media.youtube.wait(&body["seen"], || hung_up(stream))); }
@@ -328,4 +334,23 @@ pub fn on_key(name: &str) {
 pub fn listen(port: u16) -> Res<TcpListener> { TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(text) }
 pub fn run(listener: &TcpListener) {
     for stream in listener.incoming().flatten() { spawn(move || serve(stream)); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_website_is_told_nothing() {
+        let door = TcpListener::bind("127.0.0.1:0").unwrap();
+        let asked = |path: &str, site: &str| {
+            let mut page = TcpStream::connect(door.local_addr().unwrap()).unwrap();
+            page.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:1\r\n{site}\r\n").as_bytes()).unwrap();
+            read(&mut door.accept().unwrap().0, &mut Vec::new()).unwrap().not_for_them()
+        };
+        assert!(asked("/api/state", "Sec-Fetch-Site: cross-site\r\n") && asked("/api/youtubes", "sec-fetch-site: cross-site\r\n"));
+        for site in ["", "Sec-Fetch-Site: same-origin\r\n", "Sec-Fetch-Site: none\r\n"] { assert!(!asked("/api/state", site), "{site}"); }
+        // A link to the page, the way back from Spotify, and the browser extension, which shows who it is itself.
+        for path in ["/", "/spotify/callback?code=1", "/api/youtube", "/api/youtube/wait"] { assert!(!asked(path, "Sec-Fetch-Site: cross-site\r\n"), "{path}"); }
+    }
 }

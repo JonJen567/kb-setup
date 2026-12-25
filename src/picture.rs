@@ -1,6 +1,6 @@
 //! Chooses light colours from a small copy of the screen. An average of green leaves, white
 //! sky and brown earth is grey, so this looks for the strongest colour around each place instead.
-use crate::color::Rgb;
+use crate::color::{sixths, Rgb};
 
 pub const WIDTH: usize = 64;
 pub const HEIGHT: usize = 36;
@@ -34,8 +34,7 @@ pub fn pick(pixels: &[u8], before: &[i32]) -> (Vec<Rgb>, Vec<i32>) {
             add(HUES, 1.0);
             let span = max - r.min(g).min(b);
             if span == 0.0 { continue; }
-            let hue = if max == r { ((g - b) / span + 6.0) % 6.0 } else if max == g { (b - r) / span + 2.0 } else { (r - g) / span + 4.0 };
-            add(((hue / 6.0) * HUES as f64) as usize % HUES, (span / 255.0).powi(2) * (span / max)); // a small flame beats a large dark sky
+            add(((sixths(&[r, g, b], max, span) / 6.0) * HUES as f64) as usize % HUES, (span / 255.0).powi(2) * (span / max)); // a small flame beats a large dark sky
         }
     }
 

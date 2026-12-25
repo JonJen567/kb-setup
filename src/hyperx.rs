@@ -8,7 +8,7 @@ use crate::color::{round, Rgb};
 use crate::devfile::{self, build, id_of, send_to, Kind, Message, Part};
 use crate::devices::{self, column_place, key_column, LAST};
 use crate::engine::{Device, Engine, Info};
-use crate::util::{lock, sleep, Res};
+use crate::util::{lock, sleep, usb_text, Res};
 use hidapi::{DeviceInfo, HidDevice};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
@@ -33,7 +33,7 @@ pub struct Model {
     pub ids: &'static [(u16, u16)],
     interface: i32, // of its parts, the one that listens
     way: Way,
-    again: u64, // the same colours are sent again after so long, before it goes back to its own effect
+    pub again: u64, // the same colours are sent again after so long, before it goes back to its own effect
     /// Its lights in the order it counts them: a key, `@` and a column for what is no usual key, or `-` where it counts a light that is not there.
     lights: &'static [&'static str],
 }
@@ -188,7 +188,7 @@ pub fn model(vid: u16, pid: u16) -> Option<&'static Model> { known(vid, pid).fil
 /// Whether what OpenRGB says about a device means one of these.
 pub fn at(location: &str) -> bool {
     let l = location.to_lowercase();
-    MODELS.iter().flat_map(|m| m.ids).any(|(vid, pid)| l.contains(&format!("vid_{vid:04x}&pid_{pid:04x}")) && model(*vid, *pid).is_some())
+    MODELS.iter().flat_map(|m| m.ids).any(|(vid, pid)| l.contains(&usb_text(*vid, *pid)) && model(*vid, *pid).is_some())
 }
 /// Whether something else has this keyboard: a device file, which wins, or the learn helper.
 fn elsewhere(vid: u16, pid: u16) -> bool { devfile::files().iter().any(|f| (f.vid, f.pid) == (vid, pid)) || crate::learn::busy_with(&id_of(vid, pid)) }
@@ -207,7 +207,7 @@ pub fn ours(has: bool, connected: bool, coming: bool, calm: u64) -> bool {
 
 /// Starts the keyboards that are here and free, and lets go of those that OpenRGB has after all.
 pub fn watch(engine: &Arc<Engine>, connected: bool, coming: bool, calm: u64) {
-    let has = |vid, pid| devices::seen_by_openrgb(&format!("vid_{vid:04x}&pid_{pid:04x}"));
+    let has = |vid, pid| devices::seen_by_openrgb(&usb_text(vid, pid));
     let here: Vec<(u16, u16)> = devices::list().iter().map(|d| (d.vendor_id(), d.product_id())).collect();
     let mut mine = lock(&MINE);
     for (vid, pid) in MODELS.iter().flat_map(|m| m.ids) {
@@ -245,7 +245,7 @@ impl Keyboard {
 }
 impl Device for Keyboard {
     fn connect(&mut self) -> Res<()> {
-        let mut parts: Vec<DeviceInfo> = devices::list().into_iter().filter(|d| (d.vendor_id(), d.product_id()) == self.usb).collect();
+        let mut parts: Vec<DeviceInfo> = devices::list().iter().filter(|d| (d.vendor_id(), d.product_id()) == self.usb).cloned().collect();
         if parts.is_empty() { self.refused = 0; return Err("Not connected".into()); }
         parts.retain(|d| d.interface_number() == self.model.interface);
         parts.sort_by_key(|d| d.usage_page() < 0xff00); // the maker's own part first

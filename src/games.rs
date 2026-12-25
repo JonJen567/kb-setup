@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 const MODES: [&str; 2] = ["multiplayer", "story"];
 const OWED: u64 = 15_000; // how often to look for a program that still has to get its volume back
@@ -46,14 +47,32 @@ pattern!(TOGETHER, concat!("fortnite|valorant|rocket ?league|overwatch|roblox|mi
     "final fantasy xiv|guild wars|elder scrolls online|lost ark|path of exile|halo infinite|splitgate|war thunder|world of tanks|world of warships|paladins|hearthstone|",
     "team fortress|left 4 dead|garry's mod|phasmophobia|content warning|iracing|trackmania|street fighter|tekken|mortal kombat|nba 2k|arc raiders|naraka|stumble guys|",
     "aim lab|teamfight|osu!|vrchat|rec room|unturned|7 days to die|risk of rain|overcooked|payday|insurgency|squad$|hell let loose|age of empires"));
-pub fn guess(name: &str) -> &'static str { if TOGETHER.is_match(name) { "multiplayer" } else { "story" } }
+/// The answer for a name is kept, as the page asks for the same names each time.
+pub fn guess(name: &str) -> &'static str {
+    static KEPT: LazyLock<Mutex<HashMap<String, &'static str>>> = LazyLock::new(Mutex::default);
+    let mut kept = lock(&KEPT);
+    if let Some(kind) = kept.get(name) { return kind; }
+    let kind = if TOGETHER.is_match(name) { "multiplayer" } else { "story" };
+    if kept.len() < 2000 { kept.insert(name.into(), kind); }
+    kind
+}
 
-pattern!(NOT_GAMES, "crash|redist|setup|install|unins|updater|anticheat|easyanti|battleye|wallpaper");
-pattern!(STEAM, r"\\steamapps\\common\\");
+// These are looked for in each program with a window, each second, so plain words do instead of patterns.
+const NOT_GAMES: [&str; 10] = ["crash", "redist", "setup", "install", "unins", "updater", "anticheat", "easyanti", "battleye", "wallpaper"];
 pattern!(JAVA_GAMES, "minecraft|lunarclient|badlion|curseforge|4297127D64EC6");
 // Games kept in a folder of their own below one of these, and folders there that are no games.
-pattern!(SHELVES, r"\\(?:Epic Games|Riot Games|XboxGames|EA Games|Ubisoft Game Launcher\\games|GOG Galaxy\\Games)\\([^\\]+)\\");
-pattern!(NO_GAME_FOLDERS, "^(Launcher|Riot Client|GameSave|Epic Online Services|Minecraft Launcher|DirectXRedist|itchio)$");
+const SHELVES: [&str; 4] = ["Epic Games", "Riot Games", "XboxGames", "EA Games"];
+const DEEPER_SHELVES: [(&str, &str); 2] = [("Ubisoft Game Launcher", "games"), ("GOG Galaxy", "Games")];
+const NO_GAME_FOLDERS: [&str; 7] = ["Launcher", "Riot Client", "GameSave", "Epic Online Services", "Minecraft Launcher", "DirectXRedist", "itchio"];
+/// The folder of a game that lies on one of those shelves.
+fn shelved(file: &str) -> Option<&str> {
+    let parts: Vec<&str> = file.split('\\').collect();
+    let is = |at: usize, name: &str| parts.get(at).is_some_and(|p| p.eq_ignore_ascii_case(name));
+    (1..parts.len()).find_map(|i| {
+        let at = if SHELVES.iter().any(|s| is(i, s)) { i + 1 } else if DEEPER_SHELVES.iter().any(|(s, below)| is(i, s) && is(i + 1, below)) { i + 2 } else { return None };
+        parts.get(at).filter(|p| !p.is_empty() && at + 1 < parts.len()).copied()
+    })
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Game { pub key: String, pub name: String }
@@ -64,58 +83,106 @@ pub struct SteamGame { pub game: Game, pub folder: String }
 /// Which game a program file belongs to.
 pub fn game_of(file: &str, steam: &[SteamGame]) -> Option<Game> {
     let exe = file_name(file).to_lowercase();
-    if NOT_GAMES.is_match(&exe) { return None; }
+    if NOT_GAMES.iter().any(|w| exe.contains(w)) { return None; }
     let lower = file.to_lowercase();
     if let Some(own) = steam.iter().find(|g| lower.starts_with(&g.folder)) { return Some(own.game.clone()); }
-    if STEAM.is_match(file) { return None; } // Wallpaper Engine and Steam's own files
+    if lower.contains("\\steamapps\\common\\") { return None; } // Wallpaper Engine and Steam's own files
     match exe.as_str() {
         "robloxplayerbeta.exe" => return Some(named("Roblox")),
         "overwatch.exe" => return Some(named("Overwatch")),
         "javaw.exe" if JAVA_GAMES.is_match(file) => return Some(named("Minecraft")),
         _ => {}
     }
-    let folder = SHELVES.captures(file)?.get(1)?.as_str();
-    if NO_GAME_FOLDERS.is_match(folder) { return None; }
-    Some(named(match folder.to_lowercase().as_str() {
+    let folder = shelved(file)?;
+    if NO_GAME_FOLDERS.iter().any(|n| folder.eq_ignore_ascii_case(n)) { return None; }
+    Some(by_folder(folder))
+}
+/// The game in a folder with this name.
+fn by_folder(folder: &str) -> Game {
+    named(match folder.to_lowercase().as_str() {
         "rocketleague" => "Rocket League",
         "minecraft for windows" => "Minecraft",
         "witchit" => "Witch It",
         "aplaguetale" => "A Plague Tale",
         _ => folder,
-    }))
+    })
 }
 
+#[derive(Clone)]
 pub struct SteamEntry { pub id: String, pub name: String, pub folder: String, pub size: u64, pub played: u64 }
-/// One of Steam's folders with games, its "steamapps". `complete` is false when a game in it could not be read.
+/// One of Steam's folders with games, its "steamapps". `complete` is false when it, or a game in it, could not be read.
 pub struct Library { pub folder: PathBuf, pub games: Vec<SteamEntry>, pub complete: bool }
 /// Steam's shared files and Wallpaper Engine.
 pub fn not_a_game(id: &str) -> bool { id == "228980" || id == "431960" }
 
 pub fn steam_libraries() -> Vec<Library> {
     let Some(home) = registry_text("Software\\Valve\\Steam", "SteamPath") else { return Vec::new() }; // no Steam here
-    let libraries = std::fs::read_to_string(format!("{home}/steamapps/libraryfolders.vdf")).unwrap_or_default();
-    let path = Regex::new("\"path\"\\s+\"(.*?)\"").expect("pattern");
-    let parts = ["appid", "name", "installdir", "SizeOnDisk", "LastPlayed"].map(|key| any_case(&format!("\"{key}\"\\s+\"(.*?)\"")));
-    path.captures_iter(&libraries).filter_map(|c| {
-        let folder = PathBuf::from(format!("{}\\steamapps", c[1].replace("\\\\", "\\").trim_end_matches('\\')));
-        let mut library = Library { games: Vec::new(), complete: true, folder };
-        for file in std::fs::read_dir(&library.folder).ok()? {
-            let Ok(file) = file else { library.complete = false; continue };
-            let name = file.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("appmanifest_") || !name.ends_with(".acf") { continue; }
-            let text = std::fs::read_to_string(file.path()).unwrap_or_default();
-            let [id, name, folder, size, played] = std::array::from_fn(|i| parts[i].captures(&text).map(|c| c[1].to_string()).unwrap_or_default());
-            if id.is_empty() || folder.is_empty() { library.complete = false; continue; }
-            let name = if name.is_empty() || name.starts_with("appid_") { folder.clone() } else { name };
-            library.games.push(SteamEntry { id, name, folder, size: size.parse().unwrap_or(0), played: played.parse::<u64>().unwrap_or(0) * 1000 });
-        }
-        Some(library)
-    }).collect()
+    libraries_in(&std::fs::read_to_string(format!("{home}/steamapps/libraryfolders.vdf")).unwrap_or_default())
 }
+/// The libraries that Steam's list names. One that can not be read, such as on a drive that is not connected, is there without games
+/// and as not complete, so that nobody takes what belongs to its games for left behind.
+pub fn libraries_in(list: &str) -> Vec<Library> {
+    static PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new("\"path\"\\s+\"(.*?)\"").expect("pattern"));
+    PATH.captures_iter(list).map(|c| library_at(PathBuf::from(format!("{}\\steamapps", c[1].replace("\\\\", "\\").trim_end_matches('\\'))))).collect()
+}
+fn library_at(folder: PathBuf) -> Library {
+    // What each of Steam's files said, with its time and size: only one that has changed since is read again.
+    type Files = HashMap<PathBuf, (Option<SystemTime>, u64, Option<SteamEntry>)>;
+    static KEPT: LazyLock<Mutex<HashMap<PathBuf, Files>>> = LazyLock::new(Mutex::default);
+    let mut library = Library { games: Vec::new(), complete: true, folder };
+    let mut kept = lock(&KEPT);
+    let mut before = kept.remove(&library.folder).unwrap_or_default();
+    let Ok(files) = std::fs::read_dir(&library.folder) else { library.complete = false; return library };
+    let mut after = Files::new();
+    for file in files {
+        let Ok(file) = file else { library.complete = false; continue };
+        let name = file.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("appmanifest_") || !name.ends_with(".acf") { continue; }
+        let (path, about) = (file.path(), file.metadata().ok());
+        let (time, size) = (about.as_ref().and_then(|a| a.modified().ok()), about.map_or(0, |a| a.len()));
+        let game = match before.remove(&path) {
+            Some((t, s, game)) if time.is_some() && (t, s) == (time, size) && game.is_some() => game,
+            _ => std::fs::read_to_string(&path).ok().and_then(|text| steam_entry(&text)),
+        };
+        if let Some(game) = &game { library.games.push(game.clone()); } else { library.complete = false; }
+        after.insert(path, (time, size, game));
+    }
+    kept.insert(library.folder.clone(), after);
+    library
+}
+/// What one of Steam's files says about a game.
+fn steam_entry(text: &str) -> Option<SteamEntry> {
+    static PARTS: LazyLock<[Regex; 5]> = LazyLock::new(|| ["appid", "name", "installdir", "SizeOnDisk", "LastPlayed"].map(|key| any_case(&format!("\"{key}\"\\s+\"(.*?)\""))));
+    let [id, name, folder, size, played] = std::array::from_fn(|i| PARTS[i].captures(text).map(|c| c[1].to_string()).unwrap_or_default());
+    if id.is_empty() || folder.is_empty() { return None; }
+    let name = if name.is_empty() || name.starts_with("appid_") { folder.clone() } else { name };
+    Some(SteamEntry { id, name, folder, size: size.parse().unwrap_or(0), played: played.parse::<u64>().unwrap_or(0) * 1000 })
+}
+/// Steam's games, and those of other shops, which can lie in any folder.
 fn steam_games() -> Vec<SteamGame> {
     steam_libraries().into_iter().flat_map(|l| {
         let common = format!("{}\\common", l.folder.display());
         l.games.into_iter().filter(|g| !not_a_game(&g.id)).map(|g| SteamGame { game: Game { key: format!("steam-{}", g.id), name: g.name }, folder: format!("{common}\\{}\\", g.folder).to_lowercase() }).collect::<Vec<_>>()
+    }).chain(shops()).collect()
+}
+/// The games of other shops. They are read again when that was more than a quarter of a minute ago.
+fn shops() -> Vec<SteamGame> {
+    static KEPT: Mutex<Option<(Instant, Vec<SteamGame>)>> = Mutex::new(None);
+    let mut kept = lock(&KEPT);
+    if let Some((_, games)) = kept.as_ref().filter(|(read, _)| read.elapsed() < Duration::from_secs(15)) { return games.clone(); }
+    let games = shop_games(&crate::shops::games(), &other_games());
+    *kept = Some((Instant::now(), games.clone()));
+    games
+}
+/// A game that lies in a usual folder, or did before it was moved, keeps the key it has from the name of that folder.
+pub fn shop_games(games: &[crate::shops::ShopGame], usual: &[Game]) -> Vec<SteamGame> {
+    games.iter().map(|g| {
+        let folder = format!("{}\\", g.folder.display());
+        let place = by_folder(file_name(folder.trim_end_matches('\\')));
+        let game = game_of(&format!("{folder}x.exe"), &[]).or_else(|| usual.iter().find(|u| u.key == place.key).cloned());
+        // As `game_of` calls it by its program, whatever number it has at the moment.
+        let game = game.unwrap_or_else(|| if g.name.to_lowercase().starts_with("overwatch") { named("Overwatch") } else { by_folder(&g.name) });
+        SteamGame { game, folder: folder.to_lowercase() }
     }).collect()
 }
 
@@ -123,7 +190,7 @@ fn steam_games() -> Vec<SteamGame> {
 pub fn other_folders() -> Vec<(Game, PathBuf)> {
     let programs = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
     [programs.as_str(), "C:"].iter().flat_map(|r| ["Epic Games", "Riot Games", "XboxGames", "EA Games"].map(|s| format!("{r}\\{s}"))).flat_map(|root| {
-        let folders: Vec<_> = std::fs::read_dir(&root).into_iter().flatten().flatten().filter(|d| d.path().is_dir()).collect();
+        let folders: Vec<_> = std::fs::read_dir(&root).into_iter().flatten().flatten().filter(|d| d.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink() && d.path().is_dir())).collect();
         folders.into_iter().filter_map(move |d| Some((game_of(&format!("{root}\\{}\\x.exe", d.file_name().to_string_lossy()), &[])?, d.path())))
     }).collect()
 }
@@ -157,14 +224,42 @@ pub trait Room: Send + Sync {
     /// Programs with sound as (id, volume from 0 to 1, how loud now).
     fn heard(&self) -> Res<Vec<(String, f64, f64)>>;
     fn set_volume(&self, program: &str, level: f64) -> Res<()>;
+    /// The slider inside a program's player, from 0 to 1, when there is one that can be moved now. It is part of the volume
+    /// above, and it is the one that is moved. Otherwise that is Windows' own.
+    fn inside(&self, program: &str) -> Option<f64> { crate::app::app().media.inside(program) }
 }
 
+/// The games that are open, and those to leave alone, with when each was last seen.
 #[derive(Default)]
-struct Watch { looked: bool, strange: Vec<String>, ignored: Option<String>, last_seen: Option<u64>, next_look: u64 }
+struct Watch { looked: bool, strange: Vec<String>, running: Vec<String>, ignored: HashMap<String, Option<u64>>, last_seen: Option<u64>, next_look: u64 }
+
+/// Ends the name of a debt on the slider inside a program's player. No program has this sign in its name.
+const INSIDE: &str = "/inside";
+fn program_of(debt: &str) -> &str { debt.strip_suffix(INSIDE).unwrap_or(debt) }
+
+/// The volume a program would have without the modes that are over, and the debts that are settled with it. What was changed by
+/// hand since stays as it is. A debt has to wait while its slider can't be read: the one inside a player that is not there, or
+/// Windows' own behind one that is at zero.
+fn without_modes(owed: &Value, program: &str, heard: f64, inside: Option<f64>) -> (f64, Vec<String>) {
+    let (mut level, mut settled) = (heard, Vec::new());
+    for key in [program.to_string(), format!("{program}{INSIDE}")] {
+        let debt = &owed[&key];
+        let (Some(before), Some(set)) = (debt["before"].as_f64(), debt["set"].as_f64()) else { continue };
+        let share = match inside {
+            None if key != program => continue,
+            Some(share) if debt["own"] == true => if share > 0.0 { share } else { continue },
+            _ => 1.0,
+        };
+        if same(level / share, set) { level = before * share; }
+        settled.push(key);
+    }
+    (level, settled)
+}
 
 pub struct Games {
     /// auto; types: game key to 'multiplayer', 'story' or 'none'; seen: games met that are in no library, key to name; modes;
-    /// owed: volumes to put back once their program is open again, { before, set };
+    /// owed: volumes to put back once the mode is over and their program is open, { before, set, own }. own: these are of Windows' own slider
+    /// alone, and otherwise (also in what older versions saved) of the volume as heard. See INSIDE for the names;
     /// active: kept on disk, so that a restart in the middle of a game still puts things back.
     data: Mutex<Value>,
     room: Box<dyn Room>,
@@ -196,7 +291,7 @@ impl Games {
     /// Whether it has to be known which programs are open.
     pub fn watching(&self) -> bool {
         let d = lock(&self.data);
-        d["auto"] == true || (d["active"].is_object() && d["active"]["manual"] != true) || d["owed"].as_object().is_some_and(|o| !o.is_empty())
+        d["auto"] == true || if d["active"].is_object() { d["active"]["manual"] != true } else { d["owed"].as_object().is_some_and(|o| !o.is_empty()) }
     }
 
     /// Read again each time the page opens, as games come and go.
@@ -252,20 +347,23 @@ impl Games {
             *lock(&self.steam) = (self.library)();
         }
         let running: Vec<Game> = { let steam = lock(&self.steam); programs.iter().filter_map(|p| game_of(p, &steam)).collect() };
-        if w.ignored.as_ref().is_some_and(|i| !running.iter().any(|g| g.key == *i)) { w.ignored = None; }
+        w.running = running.iter().map(|g| g.key.clone()).collect();
+        w.ignored.retain(|key, seen| {
+            if running.iter().any(|g| g.key == *key) { *seen = Some(now); }
+            now.saturating_sub(*seen.get_or_insert(now)) < ENDED
+        });
         let active = &data["active"];
         if active.is_object() {
             if active["manual"] == true { return; }
             if running.iter().any(|g| active["key"] == g.key.as_str()) { w.last_seen = Some(now); }
             else if now.saturating_sub(*w.last_seen.get_or_insert(now)) >= ENDED {
-                w.ignored = active["key"].as_str().map(str::to_string);
                 w.last_seen = None;
                 self.soon(|me| if me.active() { me.undo() });
             }
             return;
         }
         if data["auto"] != true { return; }
-        let Some(game) = running.into_iter().find(|g| Some(&g.key) != w.ignored.as_ref() && type_of(&data, &g.key, &g.name) != "none") else { return };
+        let Some(game) = running.into_iter().find(|g| !w.ignored.contains_key(&g.key) && type_of(&data, &g.key, &g.name) != "none") else { return };
         w.last_seen = Some(now);
         if !game.key.starts_with("steam-") { lock(&self.data)["seen"][&game.key] = game.name.as_str().into(); }
         let mode = type_of(&data, &game.key, &game.name);
@@ -276,20 +374,50 @@ impl Games {
     fn pay_back(self: &Arc<Self>, data: &Value, programs: &[String], now: u64) {
         let Some(owed) = data["owed"].as_object().filter(|o| !o.is_empty()) else { return };
         let mut w = lock(&self.watch);
-        if data["active"].is_object() || now < w.next_look || !programs.iter().any(|p| owed.keys().any(|id| id.eq_ignore_ascii_case(stem(p)))) { return; }
+        if data["active"].is_object() || now < w.next_look { return; }
+        let open: Vec<&String> = owed.keys().filter(|k| programs.iter().any(|p| program_of(k).eq_ignore_ascii_case(stem(p)))).collect();
+        if open.is_empty() { return; }
         w.next_look = now + OWED;
-        self.soon(|me| if me.settle_debts().is_ok() { me.room.save() }); // otherwise tried again later
+        if open.iter().all(|k| k.ends_with(INSIDE) && self.room.inside(program_of(k)).is_none()) { return; } // nothing to do before the player is back
+        self.soon(|me| if me.settle_debts() == Ok(true) { me.room.save() }); // otherwise tried again later
     }
 
-    /// Gives back the volumes that are owed and whose program has sound open, unless they were changed by hand.
-    fn settle_debts(&self) -> Res<()> {
-        for (id, level, _) in self.room.heard()? {
-            let debt = lock(&self.data)["owed"][&id].clone();
-            let (Some(before), Some(set)) = (debt["before"].as_f64(), debt["set"].as_f64()) else { continue };
-            if same(level, set) { self.room.set_volume(&id, before)?; }
-            remove(&mut lock(&self.data)["owed"], &id);
+    /// Gives back the volumes that are owed and whose program has sound open. Tells whether there were any.
+    fn settle_debts(&self) -> Res<bool> {
+        let mut any = false;
+        for (id, heard, _) in self.room.heard()? { any |= self.turn(&id, heard, 1.0)?; }
+        Ok(any)
+    }
+
+    /// Gives a program the volume it had before the modes that are over, or as much of it as a mode that begins allows: that is owed then.
+    /// Tells whether there was anything to do.
+    fn turn(&self, id: &str, mut heard: f64, most: f64) -> Res<bool> {
+        let (mut inside, mut again) = (self.room.inside(id), false);
+        loop {
+            let owed = lock(&self.data)["owed"].clone();
+            let (before, settled) = without_modes(&owed, id, heard, inside);
+            let player = format!("{id}{INSIDE}");
+            // A player that is away still has its own slider down from the last time. A browser has other sounds too.
+            let down = inside.is_none() && !is_browser(id) && owed[&player]["set"].as_f64().is_some_and(|set| set <= most);
+            let level = if down { before } else { before.min(most) }; // only ever turned down
+            let lower = !same(level, before);
+            if !again && !lower && settled.is_empty() { return Ok(false); }
+            if lower { // remembered before it is changed, so that it is put back even when the change is only half done
+                let mut d = lock(&self.data);
+                for key in &settled { remove(&mut d["owed"], key); }
+                d["owed"][if inside.is_some() { &player } else { id }] = json!({ "before": before, "set": level, "own": inside.is_none() });
+            }
+            if again || lower || !same(level, heard) { self.room.set_volume(id, level)?; }
+            if let Some(share) = inside.filter(|_| self.room.inside(id).is_none()) {
+                // The player did not answer, so Windows' own was moved in its place. Then this is about that one, from where it was.
+                lock(&self.data)["owed"] = owed;
+                heard = if share > 0.0 { heard / share } else { 1.0 };
+                (inside, again) = (None, true);
+                continue;
+            }
+            if !lower { for key in &settled { remove(&mut lock(&self.data)["owed"], key); } }
+            return Ok(true);
         }
-        Ok(())
     }
 
     pub fn start(&self, mode: &str) -> Res<()> {
@@ -335,22 +463,9 @@ impl Games {
         });
         self.part("Volume", || {
             if want["media"] == "keep" && want["voice"] == "keep" { return Ok(()); }
-            let heard = self.room.heard()?;
-            self.active_set("before", "levels", json!({}));
-            self.active_set("set", "levels", json!({}));
-            for (id, now_at, _) in heard {
+            for (id, heard, _) in self.room.heard()? {
                 let Some(most) = group_of(&id).and_then(|g| want[g].as_f64()) else { continue };
-                if closing.contains(&id) { continue; }
-                let debt = remove(&mut lock(&self.data)["owed"], &id).unwrap_or_default();
-                let before = match (debt["before"].as_f64(), debt["set"].as_f64()) { (Some(b), Some(s)) if same(now_at, s) => b, _ => now_at };
-                let level = before.min(most / 100.0); // only ever turned down
-                if same(level, now_at) && same(level, before) { continue; }
-                { // remembered before it is changed, so that it is put back even when the change is only half done
-                    let mut d = lock(&self.data);
-                    d["active"]["before"]["levels"][&id] = before.into();
-                    d["active"]["set"]["levels"][&id] = level.into();
-                }
-                self.room.set_volume(&id, level)?;
+                if !closing.contains(&id) { self.turn(&id, heard, most / 100.0)?; }
             }
             Ok(())
         });
@@ -375,9 +490,9 @@ impl Games {
         lock(&self.notes).clear();
         if set["look"].is_object() && self.room.look() == set["look"] { self.room.restore(&before["look"]); }
         self.part("Volume", || {
-            let Some(levels) = set["levels"].as_object().filter(|l| !l.is_empty()) else { return Ok(()) };
-            for (id, level) in levels { lock(&self.data)["owed"][id] = json!({ "before": before["levels"][id], "set": level }); }
-            self.settle_debts()
+            for (id, level) in set["levels"].as_object().into_iter().flatten() { lock(&self.data)["owed"][id] = json!({ "before": before["levels"][id], "set": level }); } // begun by an older version
+            if lock(&self.data)["owed"].as_object().is_none_or(Map::is_empty) { return Ok(()); }
+            self.settle_debts().map(|_| ())
         });
         self.room.save();
     }
@@ -386,7 +501,9 @@ impl Games {
         if !self.active() { return; }
         {
             let mut w = lock(&self.watch);
-            w.ignored = lock(&self.data)["active"]["key"].as_str().map(str::to_string); // switched off by hand in the middle of a game: leave that game alone
+            // Switched off by hand in the middle of a game: leave that game alone. A mode that was started by hand knows of no game, so then it is each that is open.
+            let games = lock(&self.data)["active"]["key"].as_str().map_or_else(|| w.running.clone(), |key| vec![key.to_string()]);
+            w.ignored = games.into_iter().map(|key| (key, None)).collect();
             w.last_seen = None;
         }
         self.in_turn(|| if self.active() { self.undo() });
@@ -444,16 +561,27 @@ fn remove(map: &mut Value, key: &str) -> Option<Value> { map.as_object_mut().and
 mod tests {
     use super::*;
 
+    /// levels: Windows' own slider and how loud now. players: the slider inside, for the programs that have one.
     #[derive(Default)]
-    struct Desk { look: Mutex<Value>, levels: Mutex<HashMap<String, (f64, f64)>>, closed: Mutex<Vec<(String, bool)>> }
+    struct Desk { look: Mutex<Value>, levels: Mutex<HashMap<String, (f64, f64)>>, players: Mutex<HashMap<String, Player>>, closed: Mutex<Vec<(String, bool)>>, saves: AtomicUsize, looks: AtomicUsize }
+    struct Player { level: f64, here: bool, answers: bool }
     impl Room for Arc<Desk> {
         fn look(&self) -> Value { lock(&self.look).clone() }
         fn show(&self, id: &str) -> Res<()> { *lock(&self.look) = json!({ "scene": id }); Ok(()) }
         fn restore(&self, look: &Value) { *lock(&self.look) = look.clone(); }
         fn close(&self, program: &str, keep: bool) { lock(&self.closed).push((program.into(), keep)); if !keep { lock(&self.levels).remove(program); } }
-        fn save(&self) {}
-        fn heard(&self) -> Res<Vec<(String, f64, f64)>> { Ok(lock(&self.levels).iter().map(|(k, v)| (k.clone(), v.0, v.1)).collect()) }
-        fn set_volume(&self, program: &str, level: f64) -> Res<()> { lock(&self.levels).get_mut(program).ok_or("gone")?.0 = level; Ok(()) }
+        fn save(&self) { self.saves.fetch_add(1, Ordering::SeqCst); }
+        fn heard(&self) -> Res<Vec<(String, f64, f64)>> {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            Ok(lock(&self.levels).iter().map(|(k, v)| (k.clone(), v.0 * self.inside(k).unwrap_or(1.0), v.1)).collect())
+        }
+        fn set_volume(&self, program: &str, level: f64) -> Res<()> {
+            let mut own = level;
+            if let Some(p) = lock(&self.players).get_mut(program).filter(|p| p.here) { if p.answers { p.level = level; own = 1.0; } else { p.here = false; } }
+            lock(&self.levels).get_mut(program).ok_or("gone")?.0 = own;
+            Ok(())
+        }
+        fn inside(&self, program: &str) -> Option<f64> { lock(&self.players).get(program).filter(|p| p.here).map(|p| p.level) }
     }
     fn settle(g: &Games) { for _ in 0..200 { sleep(10); if !g.busy() { return; } } panic!("still busy"); }
     fn level(d: &Desk, id: &str) -> f64 { lock(&d.levels)[id].0 }
@@ -515,9 +643,134 @@ mod tests {
         g.tick(game.clone(), 21_000);
         settle(&g);
         assert!(!g.active());
+        // A window that is gone for a moment is not the end of it.
         g.tick(Some(vec![]), 22_000);
-        g.tick(game, 23_000);
+        g.tick(game.clone(), 23_000);
         settle(&g);
-        assert!(g.active());
+        assert!(!g.active());
+        g.tick(Some(vec![]), 24_000);
+        g.tick(Some(vec![]), 33_000);
+        g.tick(game.clone(), 34_000);
+        settle(&g);
+        assert!(g.active(), "the game was closed and started again");
+        // A mode started by hand over it, and switched off: the game does not bring its own mode back.
+        g.start("story").unwrap();
+        g.tick(game.clone(), 35_000);
+        g.stop();
+        g.tick(game, 36_000);
+        settle(&g);
+        assert!(!g.active());
+    }
+
+    const SPOTIFY: &str = "C:\\x\\Spotify.exe";
+    /// A desk with one program, its own slider in Windows and the one inside its player, and the modes with media at 40.
+    fn desk_with(id: &str, own: f64, inside: f64, here: bool, saved: &Value) -> (Arc<Desk>, Arc<Games>) {
+        let desk = Arc::new(Desk::default());
+        lock(&desk.levels).insert(id.into(), (own, 0.0));
+        lock(&desk.players).insert(id.into(), Player { level: inside, here, answers: true });
+        let g = Arc::new(Games::with(saved, Box::new(desk.clone()), 50));
+        for mode in MODES { g.change(&json!({ "mode": mode, "media": 40, "voice": "keep", "light": "keep" })).unwrap(); }
+        lock(&g.watch).looked = true;
+        (desk, g)
+    }
+    fn here(d: &Desk, id: &str, here: bool) { lock(&d.players).get_mut(id).unwrap().here = here; }
+    /// Windows' own slider and the one inside, in percent.
+    fn sliders(d: &Desk, id: &str) -> (i64, i64) { ((level(d, id) * 100.0).round() as i64, (lock(&d.players)[id].level * 100.0).round() as i64) }
+
+    #[test]
+    fn a_volume_inside_a_player_waits_until_the_player_is_back() {
+        let (desk, g) = desk_with("Spotify", 1.0, 0.8, true, &Value::Null);
+        g.start("story").unwrap();
+        assert_eq!(sliders(&desk, "Spotify"), (100, 40));
+        here(&desk, "Spotify", false); // a long pause: Spotify names no device
+        g.stop();
+        assert_eq!(sliders(&desk, "Spotify"), (100, 40));
+        // Nothing can be done yet, so nothing is read or saved, however long it takes.
+        let (saves, looks) = (desk.saves.load(Ordering::SeqCst), desk.looks.load(Ordering::SeqCst));
+        for t in 0..10 { g.tick(Some(vec![SPOTIFY.into()]), 20_000 + t * 20_000); settle(&g); }
+        assert_eq!((desk.saves.load(Ordering::SeqCst), desk.looks.load(Ordering::SeqCst)), (saves, looks));
+        // Another mode meanwhile leaves it: it is down already.
+        g.start("story").unwrap();
+        assert_eq!(sliders(&desk, "Spotify"), (100, 40));
+        here(&desk, "Spotify", true);
+        g.stop();
+        assert_eq!(sliders(&desk, "Spotify"), (100, 80));
+        assert_eq!(g.saved()["owed"], json!({}));
+        // Or it comes back when no mode is on.
+        g.start("story").unwrap();
+        here(&desk, "Spotify", false);
+        g.stop();
+        here(&desk, "Spotify", true);
+        g.tick(Some(vec![SPOTIFY.into()]), 400_000);
+        settle(&g);
+        assert_eq!((sliders(&desk, "Spotify"), g.saved()["owed"].clone()), ((100, 80), json!({})));
+    }
+
+    #[test]
+    fn windows_own_volume_is_put_back_when_the_player_came_meanwhile() {
+        let (desk, g) = desk_with("Spotify", 1.0, 0.8, false, &Value::Null);
+        g.start("story").unwrap();
+        assert_eq!(sliders(&desk, "Spotify"), (40, 80));
+        here(&desk, "Spotify", true); // the music starts during the game
+        g.stop();
+        assert_eq!((sliders(&desk, "Spotify"), g.saved()["owed"].clone()), ((100, 80), json!({})));
+        // Changed by hand during the game: that stays, also when it sounds as loud as the mode had it.
+        here(&desk, "Spotify", false);
+        g.start("story").unwrap();
+        lock(&desk.levels).get_mut("Spotify").unwrap().0 = 0.5;
+        here(&desk, "Spotify", true);
+        g.stop();
+        assert_eq!((sliders(&desk, "Spotify"), g.saved()["owed"].clone()), ((50, 80), json!({})));
+    }
+
+    #[test]
+    fn a_player_that_stops_answering_gets_its_volume_back_later() {
+        let answers = |d: &Desk, yes: bool| lock(&d.players).get_mut("Spotify").unwrap().answers = yes;
+        // At the end of the mode.
+        let (desk, g) = desk_with("Spotify", 1.0, 0.8, true, &Value::Null);
+        g.start("story").unwrap();
+        answers(&desk, false);
+        g.stop();
+        assert_eq!(sliders(&desk, "Spotify"), (100, 40));
+        answers(&desk, true);
+        here(&desk, "Spotify", true);
+        g.tick(Some(vec![SPOTIFY.into()]), 20_000);
+        settle(&g);
+        assert_eq!((sliders(&desk, "Spotify"), g.saved()["owed"].clone()), ((100, 80), json!({})));
+        // At its start: Windows' own is turned down in its place, and it is that one which goes back.
+        lock(&desk.levels).get_mut("Spotify").unwrap().0 = 0.9;
+        answers(&desk, false);
+        g.start("story").unwrap();
+        assert_eq!(sliders(&desk, "Spotify"), (40, 80));
+        g.stop();
+        assert_eq!((sliders(&desk, "Spotify"), g.saved()["owed"].clone()), ((90, 80), json!({})));
+    }
+
+    #[test]
+    fn a_browser_without_its_player_is_still_turned_down() {
+        let (desk, g) = desk_with("chrome", 1.0, 0.8, true, &Value::Null);
+        g.start("story").unwrap();
+        here(&desk, "chrome", false); // the video was closed
+        g.stop();
+        assert_eq!(sliders(&desk, "chrome"), (100, 40));
+        g.start("story").unwrap(); // and a film plays on another page
+        assert_eq!(sliders(&desk, "chrome"), (40, 40));
+        here(&desk, "chrome", true);
+        g.stop();
+        assert_eq!((sliders(&desk, "chrome"), g.saved()["owed"].clone()), ((100, 80), json!({})));
+    }
+
+    #[test]
+    fn what_an_older_version_owes_is_paid() {
+        // Closed during a game.
+        let (desk, g) = desk_with("Spotify", 1.0, 0.4, true, &json!({ "owed": { "Spotify": { "before": 0.8, "set": 0.4 } } }));
+        g.tick(Some(vec![SPOTIFY.into()]), 20_000);
+        settle(&g);
+        assert_eq!((sliders(&desk, "Spotify"), g.saved()["owed"].clone()), ((100, 80), json!({})));
+        // In the middle of a game.
+        let active = json!({ "mode": "story", "key": Value::Null, "name": Value::Null, "manual": true, "before": { "levels": { "Spotify": 0.9 } }, "set": { "levels": { "Spotify": 0.4 } } });
+        let (desk, g) = desk_with("Spotify", 0.4, 1.0, false, &json!({ "active": active }));
+        g.stop();
+        assert_eq!((sliders(&desk, "Spotify"), g.saved()["owed"].clone()), ((90, 100), json!({})));
     }
 }

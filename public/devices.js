@@ -9,23 +9,27 @@ let othersShape = '';   // what the card was last built from
 let othersTimer = 0;
 let removedFile = null;  // the file taken away last, which Undo brings back for a few seconds
 let removedTimer = 0;
+let needsUsbpcap = false; // "Learn it" was pressed, and the free program it takes is not here yet
 
 const learning = () => others && !['idle', 'saved', 'mapped'].includes(others.learn.phase);
 
 async function askOthers(body) {
+  let done = true;
   try {
     others = await api('/api/devices', body);
     say('othersError', '');
-  } catch (e) { say('othersError', e); }
+  } catch (e) { say('othersError', e); done = false; }
   drawOthers();
+  return done;
 }
 
 function drawOthers() {
   if (!others) return;
-  const shape = JSON.stringify([others, removedFile?.id]);
+  const { unknown, files } = others;
+  const learn = needsUsbpcap && others.learn.phase === 'idle' && !others.learn.usbpcap ? { phase: 'needs' } : others.learn;
+  const shape = JSON.stringify([others, removedFile?.id, learn.phase]);
   if (shape === othersShape) return;
   othersShape = shape;
-  const { unknown, files, learn } = others;
   // The card is always there, so that it can be found before anything is missing.
   $('othersNote').textContent = unknown.some((u) => !u.known) ? 'KB.Setup cannot use these yet. Get support if someone has made it, or let KB.Setup learn it from the maker’s own program.'
     : unknown.length ? 'KB.Setup can light this one already. If it stays dark, let KB.Setup learn it from the maker’s own program.'
@@ -51,16 +55,17 @@ function drawOthers() {
   }
   for (const f of files) {
     const what = [f.lights > 1 ? `${f.lights} lights` : f.lights ? 'Light' : '', f.dpi ? 'DPI' : '', f.lights > 1 && f.kind === 'keyboard' ? `${f.mapped} keys placed` : ''].filter(Boolean).join(', ');
-    const about = [what, f.checked ? '' : 'Made on this PC', f.stored ? 'Keeps colours in its own memory, so it only gets calm colours' : '', f.here ? '' : 'Not connected'].filter(Boolean).join(' · ');
+    const about = [what, f.checked ? '' : f.own ? 'Made on this PC' : 'Not checked by the maker of KB.Setup', f.stored ? 'Keeps colours in its own memory, so it only gets calm colours' : '', f.here ? '' : 'Not connected'].filter(Boolean).join(' · ');
     const actions = [];
     if (f.here && f.lights > 1 && f.kind === 'keyboard') actions.push(button('Place keys', { do: 'map', id: f.id }));
     if (f.here && f.kind === 'mouse' && !f.dpi && learn.usbpcap) actions.push(button('Learn DPI', { do: 'start', what: 'dpi' }));
     actions.push(el('button', { type: 'button', className: 'small', textContent: 'Remove', aria: { label: `Remove the file for ${f.name}` },
-      onclick: () => {
+      onclick: async () => {
+        if (!await askOthers({ do: 'remove', id: f.id })) return;
         removedFile = { id: f.id, name: f.name };
         clearTimeout(removedTimer);
         removedTimer = setTimeout(() => { removedFile = null; othersShape = ''; drawOthers(); }, 10000);
-        askOthers({ do: 'remove', id: f.id });
+        drawOthers();
       } }));
     list.append(el('div', { className: 'row' }, icon(f.kind === 'light' ? 'bulb' : f.kind), el('div', { className: 'name' }, f.name, el('small', { textContent: about })), ...actions));
   }
@@ -68,9 +73,8 @@ function drawOthers() {
   if (files.length) list.append(el('p', { className: 'note' }, 'To share a file you made, send it with "Ask for it" on GitHub. ', el('button', { type: 'button', className: 'link', textContent: 'Open the folder', onclick: () => askOthers({ do: 'folder' }) })));
 }
 
-function needUsbpcap() {
-  others.learn.phase = 'needs';
-  othersShape = '';
+function needUsbpcap(needs = true) {
+  needsUsbpcap = needs;
   drawOthers();
 }
 
@@ -82,11 +86,11 @@ function drawLearn(learn) {
   const cancel = go('Cancel', { do: 'stop' }, false);
   const buttons = (...b) => el('div', { className: 'buttons' }, ...b);
   const steps = LEARN_STEPS[learn.what] || LEARN_STEPS.lights;
-  const care = el('p', { className: 'note', textContent: 'Do not type passwords until the last step is done: the recording also holds what is typed on USB keyboards. It is deleted as soon as it has been read.' });
+  const care = el('p', { className: 'note', textContent: 'Do not type passwords until the last step is done: the recording also holds what is typed on USB keyboards, and what cameras and microphones on USB send. It stops after ten minutes, and is deleted as soon as it has been read.' });
   switch (learn.phase) {
     case 'needs':
       box.append(line('The helper needs USBPcap: a free program that lets KB.Setup see what the maker\'s own program sends to the device. Install it, restart the PC, then press Learn again.'),
-        buttons(go('Get USBPcap', { do: 'usbpcap' }), el('button', { type: 'button', className: 'small', textContent: 'Back', onclick: () => { others.learn.phase = 'idle'; othersShape = ''; drawOthers(); } })));
+        buttons(go('Get USBPcap', { do: 'usbpcap' }), el('button', { type: 'button', className: 'small', textContent: 'Back', onclick: () => needUsbpcap(false) })));
       break;
     case 'starting':
       box.append(line('Windows asks for permission to record what goes to and from your USB devices. Choose Yes.'), care, buttons(cancel));

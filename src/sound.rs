@@ -21,6 +21,7 @@ const LOOK: u64 = 1000; // programs and speakers come and go
 const WINDOWS: &str = "Windows sounds";
 
 type Win<T> = windows::core::Result<T>;
+type Texts = Mutex<HashMap<String, String>>;
 
 fn speakers() -> Win<Vec<IMMDevice>> {
     unsafe {
@@ -70,7 +71,7 @@ struct Program { id: String, name: String, sessions: Vec<(ISimpleAudioVolume, IA
 struct Mixer { programs: Vec<Program>, main: Option<(IAudioEndpointVolume, Option<IAudioMeterInformation>)>, speaker: String, speakers: Vec<(String, String)> }
 
 impl Mixer {
-    fn look(names: &mut HashMap<String, String>, icons: &Mutex<HashMap<String, String>>) -> Win<Mixer> {
+    fn look(names: &Texts, icons: &Texts) -> Win<Mixer> {
         let mut m = Mixer { programs: Vec::new(), main: None, speaker: String::new(), speakers: Vec::new() };
         unsafe {
             let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -85,7 +86,7 @@ impl Mixer {
                     let (Ok(volume), Ok(meter)) = (session.cast(), session.cast()) else { continue };
                     if !m.programs.iter().any(|p| p.id == id) {
                         let name = if file.is_empty() { WINDOWS.into() } else {
-                            names.entry(file.clone()).or_insert_with(|| {
+                            lock(names).entry(file.clone()).or_insert_with(|| {
                                 if let Some(png) = icon(&file) { lock(icons).insert(id.into(), png); } // without one the page shows its first letter
                                 description(&file).filter(|n| n.encode_utf16().count() <= 40).unwrap_or_else(|| id.into())
                             }).clone()
@@ -122,14 +123,14 @@ impl Mixer {
         }
     }
 
-    /// Moving a slider also ends mute, as in Windows. What is gone meanwhile shows in the next description.
+    /// What is gone meanwhile shows in the next description.
     fn apply(&self, wish: &Wish) {
         let none = std::ptr::null::<GUID>();
         unsafe {
             match wish {
                 Wish::Level(id, level) => {
-                    if let (true, Some((v, _))) = (id.is_empty(), &self.main) { let _ = v.SetMasterVolumeLevelScalar(*level, none); let _ = v.SetMute(false, none); }
-                    for v in self.volumes(id) { let _ = v.SetMasterVolume(*level, none); let _ = v.SetMute(false, none); }
+                    if let (true, Some((v, _))) = (id.is_empty(), &self.main) { let _ = v.SetMasterVolumeLevelScalar(*level, none); }
+                    for v in self.volumes(id) { let _ = v.SetMasterVolume(*level, none); }
                 }
                 Wish::Mute(id, mute) => {
                     if let (true, Some((v, _))) = (id.is_empty(), &self.main) { let _ = v.SetMute(*mute, none); }
@@ -175,8 +176,9 @@ pub fn check(wish: &Value, state: &Value) -> Res<Wish> {
 #[derive(Default)]
 struct Running { state: Option<Value>, error: Option<String>, asked: u64, send: Option<Sender<Wish>> }
 
-#[derive(Default)]
-pub struct Sound { now: Arc<Mutex<Running>>, pub icons: Arc<Mutex<HashMap<String, String>>> }
+/// names: by file, and icons: by id. Both are kept while the mixer rests, as reading them from the programs is slow.
+pub struct Sound { now: Arc<Mutex<Running>>, names: Arc<Texts>, pub icons: Arc<Texts>, mixer: fn(&Mutex<Running>, &Texts, &Texts, &Receiver<Wish>) } // a test gives its own mixer
+impl Default for Sound { fn default() -> Sound { Sound { now: Arc::default(), names: Arc::default(), icons: Arc::default(), mixer: run } } }
 
 impl Sound {
     /// Called each time the page asks, which keeps the mixer running.
@@ -186,8 +188,8 @@ impl Sound {
         if now.send.is_none() {
             let (send, receive) = channel();
             now.send = Some(send);
-            let (shared, icons) = (self.now.clone(), self.icons.clone());
-            spawn(move || run(&shared, &icons, &receive));
+            let (shared, names, icons, mixer) = (self.now.clone(), self.names.clone(), self.icons.clone(), self.mixer);
+            spawn(move || mixer(&shared, &names, &icons, &receive));
         }
         let mut answer = now.state.clone().unwrap_or_else(|| json!({}));
         answer["error"] = json!(now.error);
@@ -205,21 +207,28 @@ impl Sound {
         Err(lock(&self.now).error.clone().unwrap_or_else(|| "The mixer did not answer".into()))
     }
 
-    pub fn set(&self, wish: &Value) -> Res<()> {
+    /// Moving a slider by hand also ends mute, as in Windows.
+    pub fn set(&self, wish: &Value) -> Res<()> { self.send(wish, true) }
+    /// For the game modes: what is muted stays muted.
+    pub fn set_level(&self, program: &str, level: f64) -> Res<()> { self.send(&json!({ "program": program, "level": level }), false) }
+
+    fn send(&self, wish: &Value, by_hand: bool) -> Res<()> {
         let now = lock(&self.now);
         let send = now.send.as_ref().ok_or("The mixer is not running")?;
-        send.send(check(wish, now.state.as_ref().unwrap_or(&Value::Null))?).map_err(|_| "The mixer is not running".into())
+        let wish = check(wish, now.state.as_ref().unwrap_or(&Value::Null))?;
+        let unmute = match &wish { Wish::Level(id, _) if by_hand => Some(Wish::Mute(id.clone(), false)), _ => None };
+        for w in std::iter::once(wish).chain(unmute) { send.send(w).map_err(|_| "The mixer is not running")?; }
+        Ok(())
     }
 }
 
-fn run(shared: &Mutex<Running>, icons: &Mutex<HashMap<String, String>>, wishes: &Receiver<Wish>) {
+fn run(shared: &Mutex<Running>, names: &Texts, icons: &Texts, wishes: &Receiver<Wish>) {
     use_com();
-    let mut names = HashMap::new();
     let mut mixer = None;
     let mut looked = 0;
     loop {
         if mixer.is_none() || now() >= looked + LOOK {
-            mixer = Some(Mixer::look(&mut names, icons));
+            mixer = Some(Mixer::look(names, icons));
             looked = now();
         }
         let described = match mixer.as_ref().unwrap() { Ok(m) => m.describe(), Err(e) => Err(e.clone()) };
@@ -238,5 +247,48 @@ fn run(shared: &Mutex<Running>, icons: &Mutex<HashMap<String, String>>, wishes: 
             if matches!(w, Wish::Speaker(_)) { looked = 0; }
             wish = wishes.try_recv().ok();
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    pub const QUIET: u64 = 150;
+
+    /// One program and a mixer that takes every wish, but touches nothing real. It stops soon after the last question, as the real one does.
+    pub fn stand_in(program: &str, level: f64, mute: bool) -> Sound {
+        fn mixer(shared: &Mutex<Running>, windows: &Texts, _: &Texts, wishes: &Receiver<Wish>) {
+            loop {
+                {
+                    let (mut now, windows) = (lock(shared), lock(windows));
+                    if crate::util::now().saturating_sub(now.asked) > QUIET { *now = Running::default(); return; }
+                    now.state = Some(json!({ "programs": [{ "id": windows["id"], "level": windows["level"].parse::<f64>().unwrap(), "mute": windows["mute"] == "true", "peak": 0.0 }] }));
+                }
+                while let Ok(wish) = wishes.recv_timeout(Duration::from_millis(10)) {
+                    match wish {
+                        Wish::Level(_, level) => { lock(windows).insert("level".into(), level.to_string()); }
+                        Wish::Mute(_, mute) => { lock(windows).insert("mute".into(), mute.to_string()); }
+                        Wish::Speaker(_) => {}
+                    }
+                }
+            }
+        }
+        let sound = Sound { mixer, ..Sound::default() };
+        lock(&sound.names).extend([("id", program.to_string()), ("level", level.to_string()), ("mute", mute.to_string())].map(|(k, v)| (k.to_string(), v)));
+        sound
+    }
+
+    #[test]
+    fn only_a_slider_moved_by_hand_ends_mute() {
+        let s = stand_in("Discord", 1.0, true);
+        let seen = |s: &Sound| { sleep(60); let p = s.ready().unwrap()["programs"][0].clone(); (p["level"].clone(), p["mute"].clone()) };
+        s.ready().unwrap();
+        s.set_level("Discord", 0.5).unwrap();
+        assert_eq!(seen(&s), (json!(0.5), json!(true)));
+        s.set(&json!({ "program": "Discord", "level": 0.75 })).unwrap();
+        assert_eq!(seen(&s), (json!(0.75), json!(false)));
+        s.set(&json!({ "program": "Discord", "mute": true })).unwrap();
+        assert_eq!(seen(&s), (json!(0.75), json!(true)));
+        assert!(s.set(&json!({ "program": "Slack", "level": 0.5 })).is_err(), "it has no sound open");
     }
 }

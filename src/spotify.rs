@@ -196,11 +196,11 @@ impl Spotify {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+    pub type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
 
-    fn fake(saved: Value, answer: impl Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static) -> (Arc<Spotify>, Seen) {
+    pub fn fake(saved: Value, answer: impl Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static) -> (Arc<Spotify>, Seen) {
         let seen: Seen = Arc::default();
         let log = seen.clone();
         (Arc::new(Spotify::with(saved, "http://127.0.0.1:7817/spotify/callback".into(), Box::new(|| {}), Box::new(move |method, url, _, body| {

@@ -114,7 +114,7 @@ async function sendPending() {
     }
     banner('');
     return true;
-  } catch (e) { banner(`Change not applied: ${e.message}`); return false; }
+  } catch (e) { pending = {}; banner(`Change not applied: ${e.message}`); return false; } // what was changed meanwhile must not go out later with something else
 }
 
 const changeLight = (ref, values) => { const [kind, id] = ref.split('/'); return change({ [kind]: { [id]: values } }); };
@@ -478,6 +478,7 @@ function render() {
   renderPlayers();
   renderSetup();
   if (data.unsaved) banner('Your last changes are not saved yet: another program holds config.json, or the disk is full. KB.Setup keeps trying.');
+  else if ($('banner').textContent.startsWith('Your last changes')) banner('');
   // Rebuild the lists only when their contents change, so focus and open pickers survive.
   const now = JSON.stringify([devices.map((d) => [d.id, d.name]), hue.paired, hue.error, hue.lights, usedLamps().length,
     usedLamps().map((l) => l.id), choosing, state.groups, state.scenes, state.schedule, data.sun, group()?.single && target]);
@@ -665,7 +666,7 @@ function renderFan() {
     [...$(id).children].forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === String(s[key])));
   }
   $('fanManualField').hidden = s.speed !== 'manual';
-  if (document.activeElement !== $('fanManual') || !fanBusy) showManual(s.manual);
+  if (!dragging && (document.activeElement !== $('fanManual') || !fanBusy)) showManual(s.manual);
 }
 
 function showManual(value) {
@@ -699,11 +700,15 @@ const watts = (v) => `${v < 10 ? +v.toFixed(1) : Math.round(v)} W`;
 const degrees = (v) => `${Number.isInteger(v) ? v : v.toFixed(1)}°`;
 
 async function sendAir(id, wish) {
-  airHeld = Date.now() + 1500;
+  const held = airHeld = Date.now() + 1500; // another value once the answer is there: something was pressed since, and the answer is too old
   const now = airNow[id];
   if (now?.status) Object.assign(now.status, wish, wish.mode && { on: true });
   cards[id]?.draw();
-  try { takeAir(await api('/api/air', { id, set: wish })); cards[id]?.fail(''); } catch (e) { airHeld = 0; cards[id]?.fail(e); }
+  try {
+    const list = await api('/api/air', { id, set: wish });
+    if (airHeld === held) takeAir(list);
+    cards[id]?.fail('');
+  } catch (e) { if (airHeld === held) airHeld = 0; cards[id]?.fail(e); }
 }
 function takeAir(list) {
   for (const { id, ...now } of list) airNow[id] = now;
@@ -815,7 +820,8 @@ function renderUnits() {
 async function pollAir() {
   if (stopped) return;
   if (data && !document.hidden && shows(...units().map((u) => `unit-${u.id}`)) && Date.now() > airHeld) {
-    try { const list = await api('/api/air'); if (Date.now() > airHeld) takeAir(list); } catch { /* the page already says when KB.Setup is not running */ }
+    const held = airHeld;
+    try { const list = await api('/api/air'); if (airHeld === held) takeAir(list); } catch { /* the page already says when KB.Setup is not running */ }
   }
   setTimeout(pollAir, 3000);
 }
@@ -839,7 +845,9 @@ let found = null;        // what the last search found
 let searching = false;
 let adding = '';         // the one being added, as brand and address
 let things = null;       // what Home Assistant has
+let homeNext = 0;        // when that is read next
 let renaming = null;     // the device being renamed
+let rgbProblem = '';     // what went wrong with the last choice for OpenRGB
 let setupShape = '';
 let homeShape = '';
 
@@ -859,7 +867,7 @@ async function addDevice(brand, ip, errorAt = 'addError') {
 }
 async function removeDevice(id) {
   say('mineError', '');
-  try { data = await api('/api/remove', { id }); if (id === 'home') things = null; } catch (e) { say('mineError', e); }
+  try { data = await api('/api/remove', { id }); homeNext = 0; if (id === 'home') things = null; } catch (e) { say('mineError', e); }
   render();
 }
 async function renameDevice(id, name) {
@@ -976,15 +984,15 @@ function renderSetup() {
     : p.running ? 'OpenRGB is starting…' : p.installed ? 'OpenRGB is here but not running. It stops by itself when it finds nothing KB.Setup needs it for.'
       : p.possible ? 'Not in use.' : 'To use it, install it from openrgb.org, open its SDK Server tab and choose Start Server.')
     + (skipped.length ? ` It cannot set colours on: ${skipped.join(', ')}.` : '');
-  $('rgbError').textContent = p.error || '';
-  $('rgbError').hidden = !p.error;
+  $('rgbError').textContent = rgbProblem || p.error || '';
+  $('rgbError').hidden = !$('rgbError').textContent;
 
   $('homeConnect').hidden = data.home.connected;
   $('homeThings').hidden = !data.home.connected;
   $('homeNote').textContent = data.home.connected ? 'Tick what you want here. Lamps join your lights, the rest goes to the Air page.'
     : 'If you have Home Assistant, its lamps, air conditioners, fans and plugs of nearly any brand work here too.';
+  if (shows('home') && data.home.connected && Date.now() > homeNext) loadHome();
   buildHome();
-  if (shows('home') && data.home.connected && !things) loadHome();
 }
 
 // How many lights are on each connector. Not drawn anew while someone types in it.
@@ -997,26 +1005,30 @@ function showConnectors(list) {
   $('rgbConnectors').replaceChildren(...list.map((c) => {
     const count = el('input', { type: 'number', className: 'text', id: `rgb-${c.id}`, min: c.least, max: c.most, required: true, value: c.count, onchange: async () => {
       if (!count.reportValidity()) return;
-      try { data = await api('/api/openrgb', { do: 'size', id: c.id, count: +count.value }); } catch (e) { count.value = c.count; data.openrgb.program.error = e.message; }
-      render();
+      await askOpenRgb({ do: 'size', id: c.id, count: +count.value }, () => { count.value = c.count; });
     } });
     return el('div', { className: 'row' }, el('label', { className: 'name', htmlFor: count.id }, c.name, el('small', {}, `Room for ${c.most} lights`)), count);
   }));
 }
 
+async function askOpenRgb(wish, failed) {
+  try { data = await api('/api/openrgb', wish); rgbProblem = ''; } catch (e) { rgbProblem = e.message; failed?.(); }
+  render();
+}
+
 async function loadHome() {
-  things = [];
+  homeNext = Infinity;
   try {
     const list = await api('/api/home');
     if (list.error) throw new Error(list.error);
     things = list;
     say('homeError', '');
-  } catch (e) { say('homeError', e); }
+  } catch (e) { homeNext = Date.now() + 15000; say('homeError', e); }
   buildHome();
 }
 function buildHome() {
   const find = $('homeFind').value.trim().toLowerCase();
-  const now = JSON.stringify([things, find]);
+  const now = JSON.stringify([things || $('homeError').hidden, find]);
   if (now === homeShape) return;
   homeShape = now;
   const out = [];
@@ -1031,7 +1043,8 @@ function buildHome() {
     } });
     out.push(el('div', { className: 'row' }, el('label', { className: 'name', htmlFor: tick.id }, t.name, el('small', {}, t.entity)), tick));
   }
-  $('homeList').replaceChildren(...(out.length ? out : [el('p', { className: 'note' }, find ? 'Nothing with that name.' : 'Reading your devices…')]));
+  const none = !things ? ($('homeError').hidden ? 'Reading your devices…' : '') : find ? 'Nothing with that name.' : 'Home Assistant has no lamps, air conditioners, fans or plugs.';
+  $('homeList').replaceChildren(...(out.length ? out : none ? [el('p', { className: 'note' }, none)] : []));
 }
 
 /* ---- Sound ---- */
@@ -1130,7 +1143,7 @@ async function pollSound() {
       renderSound(s);
     } catch { /* the page already says when KB.Setup is not running */ }
   }
-  setTimeout(pollSound, shown ? 120 : 250);
+  setTimeout(pollSound, !shown ? 250 : resting() ? 330 : 120);
 }
 
 /* ---- Mouse ---- */
@@ -1193,6 +1206,7 @@ const VOLUMES = [['keep', 'Leave as it is'], [0, 'Silent'], ...[10, 20, 30, 40, 
 let library = null;   // the games on this PC and the programs that are open
 let gamesShape = '';
 let gameBusy = false; // a mode is being switched on or off from here
+const closeNext = {}; // by mode: the programs to close as ticked here, until the answer to the last tick is in
 
 const options = (list) => list.map(([value, textContent]) => el('option', { value, textContent }));
 
@@ -1211,7 +1225,7 @@ async function switchMode(path, body) {
 
 // One mode: what happens to the lights, volumes and other programs.
 function buildMode(mode) {
-  const want = data.games.modes[mode];
+  const want = { ...data.games.modes[mode], ...(closeNext[mode] && { close: closeNext[mode] }) };
   const row = (key, label, choices, hint) => {
     const id = `${mode}-${key}`;
     const select = el('select', { id, className: 'text', onchange: () => {
@@ -1225,11 +1239,13 @@ function buildMode(mode) {
   if (!lights.some(([id]) => id === want.light)) lights.push([want.light, 'Deleted scene']);
   const open = library?.apps || [];
   const programs = [...open, ...want.close.filter((id) => !open.some((a) => a.id === id)).map((id) => ({ id, name: id }))];
-  const size = (mb) => (mb >= 1000 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
+  const size = (mb) => (mb >= 1000 ? `${+(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
   const closing = el('div', { className: 'closing', role: 'group', aria: { label: `Programs to close in ${MODE_NAMES[mode]} mode` } }, ...programs.map((a) => {
-    const tick = el('input', { type: 'checkbox', id: `${mode}-close-${a.id}`, checked: want.close.includes(a.id), onchange: () => {
-      const others = data.games.modes[mode].close.filter((id) => id !== a.id);
-      sendGames('/api/games', { mode, close: tick.checked ? [...others, a.id] : others });
+    const tick = el('input', { type: 'checkbox', id: `${mode}-close-${a.id}`, checked: want.close.includes(a.id), onchange: async () => {
+      const others = (closeNext[mode] || data.games.modes[mode].close).filter((id) => id !== a.id);
+      const close = closeNext[mode] = tick.checked ? [...others, a.id] : others;
+      await sendGames('/api/games', { mode, close });
+      if (closeNext[mode] === close) delete closeNext[mode];
     } });
     return el('label', {}, tick, el('span', {}, a.name, ...(a.mb ? [' ', el('small', {}, size(a.mb))] : [])));
   }));
@@ -1335,6 +1351,8 @@ const inSight = new Set();
 const sight = new IntersectionObserver((cards) => cards.forEach(({ target, isIntersecting }) => inSight[isIntersecting ? 'add' : 'delete'](target.dataset.card)), { rootMargin: '120px' });
 for (const id of ['picture', 'colour', 'map']) sight.observe(document.querySelector(`[data-card=${id}]`));
 const drawn = (...ids) => ids.some((id) => shows(id) && inSight.has(id));
+// A game runs and this window is not in use: then everything that moves here takes it slowly, to leave the PC to the game.
+const resting = () => data?.games?.active && !document.hasFocus();
 
 // Each change draws the soft glows of the desk and the map again, which is most of what this page costs. A slow effect moves a
 // colour by 1 of 255 from one picture to the next, which nobody sees, so it waits until some colour has moved by STEP. Fast
@@ -1355,9 +1373,8 @@ let lastSeen = 0;
 let nextPaint = 0;
 function paint(now) {
   clearTimeout(nextPaint);
-  // Asking for every frame keeps the graphics card awake. While a game runs and this window is not in use, once a second is enough.
-  const resting = data?.games?.active && !document.hasFocus();
-  nextPaint = setTimeout(requestAnimationFrame, resting ? 1000 : drawn('picture', 'colour', 'map') ? 28 : 100, paint);
+  // Asking for every frame keeps the graphics card awake. When resting, once a second is enough.
+  nextPaint = setTimeout(requestAnimationFrame, resting() ? 1000 : drawn('picture', 'colour', 'map') ? 28 : 100, paint);
   if (!data) return;
   const { state, devices } = data;
   const t = Date.now() / 1000;
@@ -1367,18 +1384,21 @@ function paint(now) {
     return Color.scale(Color.colorOnMap(look, spot, state.flow, t, seen), 0.5 + (0.5 * look.brightness) / 100);
   };
   const lit = (own) => state.power && !data.away && own.on !== false;
-  const shown = {};
-  const onWall = [];   // lamps of any brand
-  for (const d of devices) {
-    const own = state.devices[d.id] || {};
-    const colors = lit(own) && d.status === 'connected' ? spotsOf(`devices/${d.id}`).map((spot) => at(own, spot)) : null;
-    if (d.kind === 'lamp') onWall.push(colors && colors[0]); else shown[partOf(d)] ??= colors;
-  }
-  const used = usedLamps();
-  const lamps = [...used.map((l) => (lit(state.hue[l.id]) ? at(state.hue[l.id], spotsOf(`hue/${l.id}`)[0], calm) : null)), ...onWall];
-  if (hasMoved([...Object.values(shown), ...lamps], [Scene.svg.firstChild, $('mapFloor').firstChild, drawn('picture'), drawn('map')])) {
-    if (drawn('picture')) Scene.draw(shown, lamps);
-    if (drawn('map')) paintMap(at, lit);
+  const [picture, map] = [drawn('picture'), drawn('map')];
+  if (picture || map) {   // only then the colour of every single light is worked out
+    const shown = {};
+    const onWall = [];   // lamps of any brand
+    for (const d of devices) {
+      const own = state.devices[d.id] || {};
+      const colors = lit(own) && d.status === 'connected' ? spotsOf(`devices/${d.id}`).map((spot) => at(own, spot)) : null;
+      if (d.kind === 'lamp') onWall.push(colors && colors[0]); else shown[partOf(d)] ??= colors;
+    }
+    const used = usedLamps();
+    const lamps = [...used.map((l) => (lit(state.hue[l.id]) ? at(state.hue[l.id], spotsOf(`hue/${l.id}`)[0], calm) : null)), ...onWall];
+    if (hasMoved([...Object.values(shown), ...lamps], [Scene.svg.firstChild, $('mapFloor').firstChild, picture, map])) {
+      if (picture) Scene.draw(shown, lamps);
+      if (map) paintMap(at, lit);
+    }
   }
 
   if (shows('desk', 'hue') && now - lastSeen > 90) { lastSeen = now; paintList(at, lit, calm); }
@@ -1410,7 +1430,8 @@ async function pollLive() {
   const following = data?.state.power && !document.hidden && [data.state, ...Object.values(data.state.devices), ...Object.values(data.state.hue)]
     .some((l) => ['music', ...Color.FOLLOWS_SCREEN].includes(l.effect));
   live = following ? await api('/api/live').catch(() => ({})) : {};
-  setTimeout(pollLive, following ? 90 : 500);
+  // As often as they are shown: the glow behind the page takes them in 5 times a second, the lights drawn on it more often.
+  setTimeout(pollLive, !following ? 500 : resting() ? 330 : drawn('picture', 'map') || shows('desk', 'hue') ? 90 : 200);
 }
 
 /* ---- Updates ---- */
@@ -1648,7 +1669,7 @@ $('spotifyForm').onsubmit = async (e) => {
   say('spotifyError', '');
   try { data = await api('/api/spotify/connect', { clientId: $('spotifyId').value }); render(); } catch (err) { say('spotifyError', err); }
 };
-$('spotifyForget').onclick = async () => { data = await api('/api/spotify/forget', {}); render(); };
+$('spotifyForget').onclick = async () => { try { data = await api('/api/spotify/forget', {}); render(); } catch (err) { say('spotifyError', err); } };
 $('gameAuto').onchange = (e) => sendGames('/api/games', { auto: e.target.checked });
 $('gameStop').onclick = () => switchMode('/api/games/stop', {});
 $('gameFind').oninput = buildLibrary;
@@ -1660,6 +1681,7 @@ $('fanFilter').onclick = () => changeFan({ filter: false });
 $('fanOn').onchange = (e) => changeFan({ on: e.target.checked });
 $('fanManual').oninput = (e) => { dragging = true; showManual(+e.target.value); };
 $('fanManual').onchange = (e) => { dragging = false; changeFan({ manual: +e.target.value }); };
+for (const end of ['pointerup', 'pointercancel', 'blur']) $('fanManual').addEventListener(end, () => { dragging = false; }); // let go where it was: then no change comes
 $('search').onclick = async () => {
   searching = true;
   say('addError', '');
@@ -1691,13 +1713,13 @@ $('homeForm').onsubmit = async (e) => {
   const button = e.target.querySelector('button');
   button.disabled = true;
   say('homeError', '');
-  try { data = await api('/api/home/connect', { url: $('homeUrl').value.trim(), token: $('homeToken').value.trim() }); $('homeToken').value = ''; things = null; render(); } catch (err) { say('homeError', err); }
+  try { data = await api('/api/home/connect', { url: $('homeUrl').value.trim(), token: $('homeToken').value.trim() }); $('homeToken').value = ''; things = null; homeNext = 0; render(); } catch (err) { say('homeError', err); }
   button.disabled = false;
 };
 $('homeFind').oninput = buildHome;
-$('screenPick').onchange = async () => { try { data = await api('/api/screen', { id: $('screenPick').value }); } catch { $('screenPick').blur(); } render(); };
+$('screenPick').onchange = async () => { try { data = await api('/api/screen', { id: $('screenPick').value }); } catch (e) { banner(`Change not applied: ${e.message}`); $('screenPick').blur(); } render(); };
 for (const [id, wish] of [['rgbGet', () => 'get'], ['rgbUse', () => ($('rgbUse').checked ? 'on' : 'off')], ['rgbApart', () => ($('rgbApart').checked ? 'apart' : 'together')]]) {
-  $(id).addEventListener(id === 'rgbGet' ? 'click' : 'change', async () => { try { data = await api('/api/openrgb', { do: wish() }); } catch (e) { data.openrgb.program.error = e.message; } render(); });
+  $(id).addEventListener(id === 'rgbGet' ? 'click' : 'change', () => askOpenRgb({ do: wish() }));
 }
 
 // A copy of the settings, as a file to keep or to take to another PC.

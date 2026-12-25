@@ -1,18 +1,20 @@
 //! What the app asks Windows: open programs and their windows, a tiny copy of the screen, idle time, icons, the clock.
-use crate::util::{base64, file_name, stem, wide};
+use crate::util::{base64, file_name, lock, stem, wide};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 use windows::core::{Ref, BOOL, HRESULT, PCWSTR, PWSTR};
 use windows::Media::Control::{GlobalSystemMediaTransportControlsSessionManager as Sessions, GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback};
 use windows::Win32::Foundation::{CloseHandle, E_ABORT, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetFileInformationByHandle, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, BY_HANDLE_FILE_INFORMATION};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
-use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, K32EnumProcesses, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RRF_RT_REG_QWORD, RRF_RT_REG_SZ};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount};
 use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
@@ -148,6 +150,23 @@ fn registry_keys(root: HKEY, key: &str) -> Vec<String> {
     }
     found
 }
+/// The names of the values in a key. Windows writes some of its lists that way, with the path of a program as the name.
+fn registry_names(root: HKEY, key: &str) -> Vec<String> {
+    let path = wide(key);
+    let mut open = HKEY::default();
+    let mut found = Vec::new();
+    unsafe {
+        if RegOpenKeyExW(root, PCWSTR(path.as_ptr()), None, KEY_READ, &mut open).is_err() { return found; }
+        let mut name = vec![0u16; 16_384]; // as long as a name can be
+        for i in 0.. {
+            let mut size = name.len() as u32;
+            if RegEnumValueW(open, i, Some(PWSTR(name.as_mut_ptr())), &mut size, None, None, None, None).is_err() { break; }
+            found.push(String::from_utf16_lossy(&name[..size as usize]));
+        }
+        let _ = RegCloseKey(open);
+    }
+    found
+}
 
 /// The programs Windows recognised as games, each with when it last ran in milliseconds since 1970. Windows keeps this list for its game bar.
 pub fn games_played() -> Vec<(String, u64)> {
@@ -159,17 +178,150 @@ pub fn games_played() -> Vec<(String, u64)> {
     }).collect()
 }
 
-/// Installed programs that say in which folder they are.
-pub fn installed() -> Vec<(String, String)> {
+/// One line of Windows' lists of installed programs. Whatever it does not say is empty.
+#[derive(Clone, Debug, Default)]
+pub struct Installed { pub name: String, pub maker: String, pub folder: String, pub files: Vec<String> }
+pub fn installed_programs() -> Vec<Installed> {
     const LIST: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
     const OLDER: &str = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"; // 32-bit programs
     [(HKEY_LOCAL_MACHINE, LIST), (HKEY_LOCAL_MACHINE, OLDER), (HKEY_CURRENT_USER, LIST)].into_iter().flat_map(|(root, list)| {
-        registry_keys(root, list).into_iter().filter_map(move |k| {
+        registry_keys(root, list).into_iter().map(move |k| {
             let key = format!("{list}\\{k}");
-            let folder = registry_words(root, &key, "InstallLocation")?.trim().trim_matches('"').trim_end_matches('\\').to_string();
-            Some((registry_words(root, &key, "DisplayName").filter(|n| !n.is_empty())?, folder)).filter(|(_, f)| !f.is_empty())
+            let words = |name: &str| registry_words(root, &key, name).unwrap_or_default().trim().to_string();
+            let name = Some(words("DisplayName")).filter(|n| !n.is_empty()).unwrap_or(k.clone()); // some are only known by their key
+            let files = ["DisplayIcon", "UninstallString", "QuietUninstallString"].iter().filter_map(|n| program_in(&words(n))).collect();
+            Installed { name, maker: words("Publisher"), folder: words("InstallLocation").trim_matches('"').replace('/', "\\").trim_end_matches('\\').to_string(), files }
         })
     }).collect()
+}
+/// Installed programs that say in which folder they are.
+pub fn installed() -> Vec<(String, String)> { installed_programs().into_iter().filter(|p| !p.folder.is_empty()).map(|p| (p.name, p.folder)).collect() }
+
+/// The program file in a command line, such as "C:\\Program Files\\A\\a.exe" /x. None when there is no full path in it.
+pub fn program_in(command: &str) -> Option<String> {
+    let c = command.trim();
+    let c = c.strip_prefix("\\??\\").unwrap_or(c).replace('/', "\\"); // as drivers and services write it
+    let low = c.to_ascii_lowercase(); // the same number of bytes
+    let path = if let Some(rest) = c.strip_prefix('"') { rest.split('"').next()?.to_string() } else { [".exe", ".sys", ".dll", ".ico"].iter().filter_map(|e| low.find(e)).min().map_or(c.clone(), |at| c[..at + 4].to_string()) };
+    let path = path.split(',').next()?.trim().to_string(); // an icon's number in its file
+    (path.len() > 3 && path.as_bytes()[0].is_ascii_alphabetic() && path[1..].starts_with(":\\")).then_some(path)
+}
+
+/// Programs that Windows starts by itself or finds by their name: services and drivers, what starts at sign-in, and App Paths.
+pub fn registered_programs() -> Vec<String> {
+    const SERVICES: &str = "SYSTEM\\CurrentControlSet\\Services";
+    const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const RUN_OLDER: &str = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const PATHS: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths";
+    let services = registry_keys(HKEY_LOCAL_MACHINE, SERVICES).into_iter().filter_map(|k| registry_words(HKEY_LOCAL_MACHINE, &format!("{SERVICES}\\{k}"), "ImagePath"));
+    let started = [(HKEY_CURRENT_USER, RUN), (HKEY_LOCAL_MACHINE, RUN), (HKEY_LOCAL_MACHINE, RUN_OLDER)].into_iter()
+        .flat_map(|(root, key)| registry_names(root, key).into_iter().filter_map(move |n| registry_words(root, key, &n)));
+    let named = [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().flat_map(|root| registry_keys(root, PATHS).into_iter().filter_map(move |k| registry_words(root, &format!("{PATHS}\\{k}"), "")));
+    services.chain(started).chain(named).filter_map(|c| program_in(&c)).collect()
+}
+
+/// Programs that were started on this PC at some time, with the name and maker Windows wrote down for some of them.
+/// The file may be gone since: that is what makes this list worth reading.
+pub fn started_before() -> Vec<(String, String, String)> {
+    const NAMES: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache";
+    const CHECKED: &str = "Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store";
+    const SWITCHED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FeatureUsage\\AppSwitched";
+    let mut all: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    let whole = |p: &str| p.get(1..3) == Some(":\\");
+    for value in registry_names(HKEY_CURRENT_USER, NAMES) {
+        let Some((path, what)) = value.rsplit_once('.').filter(|(p, _)| whole(p)) else { continue };
+        let one = all.entry(path.to_lowercase()).or_insert_with(|| (path.into(), String::new(), String::new()));
+        let said = registry_words(HKEY_CURRENT_USER, NAMES, &value).unwrap_or_default().trim().to_string();
+        match what { "FriendlyAppName" => one.1 = said, "ApplicationCompany" => one.2 = said, _ => {} }
+    }
+    let others = [CHECKED, SWITCHED].into_iter().flat_map(|key| registry_names(HKEY_CURRENT_USER, key)).chain(games_played().into_iter().map(|(file, _)| file));
+    for path in others.filter(|p| whole(p)) { all.entry(path.to_lowercase()).or_insert_with(|| (path, String::new(), String::new())); }
+    all.into_values().filter(|(path, ..)| path.to_lowercase().ends_with(".exe")).collect()
+}
+
+/// The names of the installed Store apps, as "Maker.App".
+pub fn store_apps() -> Vec<String> {
+    const LIST: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+    registry_keys(HKEY_CURRENT_USER, LIST).into_iter().flat_map(|k| {
+        let shown = registry_words(HKEY_CURRENT_USER, &format!("{LIST}\\{k}"), "DisplayName").filter(|n| !n.starts_with('@') && !n.is_empty());
+        k.split('_').next().map(str::to_string).into_iter().chain(shown)
+    }).collect()
+}
+
+/// The program a shortcut starts, read from the file itself: asking Windows takes some 25 ms for each. None when the path is not
+/// written in it in the plain way, and then Windows has to say.
+/// The layout: https://learn.microsoft.com/openspecs/windows_protocols/ms-shllink
+fn target_in(link: &[u8]) -> Option<String> {
+    const HAS_IDS: u32 = 1;
+    const HAS_INFO: u32 = 2;
+    const UNICODE: u32 = 0x80;
+    const HAS_VARIABLES: u32 = 0x200;
+    const BY_INSTALLER: u32 = 0x1000;
+    const WITH_VARIABLES: u32 = 0xA000_0001; // the block with a path such as %ProgramFiles%\App\app.exe
+    let short = |at: usize| Some(u16::from_le_bytes(link.get(at..at + 2)?.try_into().ok()?) as usize);
+    let long = |at: usize| Some(u32::from_le_bytes(link.get(at..at.checked_add(4)?)?.try_into().ok()?));
+    let flags = long(20).filter(|_| long(0) == Some(0x4C))?;
+    if flags & BY_INSTALLER != 0 { return None; } // the installer knows where it is
+    let mut at = 0x4C;
+    if flags & HAS_IDS != 0 { at += 2 + short(at)?; }
+    let info = at;
+    if flags & HAS_INFO != 0 { at += long(at)?.max(4) as usize; }
+    if flags & HAS_VARIABLES != 0 {
+        // The texts: a name, the folder, the words that go with it and so on, each with its length before it.
+        for text in 2..7 { if flags & 1 << text != 0 { at += 2 + short(at)? * if flags & UNICODE != 0 { 2 } else { 1 }; } }
+        while let Some(size) = long(at).filter(|s| *s >= 8) {
+            if long(at + 4)? == WITH_VARIABLES {
+                let path: Vec<u16> = link.get(at + 268..at + 788)?.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                return Some(until_zero(&path)).filter(|p| !p.is_empty());
+            }
+            at = at.checked_add(size as usize)?;
+        }
+        return None;
+    }
+    if flags & HAS_INFO == 0 || long(info + 8)? & 3 != 1 { return None; } // not on a drive of this PC
+    let text = |place: usize| { let from = link.get(info + long(info + place)? as usize..)?; std::str::from_utf8(from.split(|b| *b == 0).next()?).ok().filter(|t| t.is_ascii()).map(str::to_string) };
+    let path = text(16)? + &text(24)?;
+    (path.get(1..3) == Some(":\\")).then_some(path)
+}
+
+/// Shortcuts in the Start menu, on the desktop and on the taskbar, as (name, program). Windows is not asked to look for programs that moved.
+pub fn shortcuts() -> Vec<(String, String)> { shortcuts_by(target_in) }
+fn shortcuts_by(read: fn(&[u8]) -> Option<String>) -> Vec<(String, String)> {
+    use windows::{core::Interface, Win32::System::Com::{IPersistFile, STGM_READ}};
+    use_com();
+    let place = |name: &str, below: &str| std::env::var_os(name).map(|p| PathBuf::from(p).join(below));
+    // A desktop may hold whole projects with thousands of folders, so only two deep there.
+    let mut left: Vec<(PathBuf, u8)> = [(place("APPDATA", "Microsoft\\Windows\\Start Menu"), 0), (place("ProgramData", "Microsoft\\Windows\\Start Menu"), 0), (known_folder("Desktop"), 4), (place("PUBLIC", "Desktop"), 4),
+        (place("APPDATA", "Microsoft\\Internet Explorer\\Quick Launch"), 0)].into_iter().filter_map(|(p, depth)| Some((p?, depth))).collect();
+    let mut found = Vec::new();
+    let Ok(link) = (unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_ALL) }) else { return found };
+    let Ok(file) = link.cast::<IPersistFile>() else { return found };
+    while let Some((folder, depth)) = left.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() { if depth < 6 { left.push((path, depth + 1)); } continue; }
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) { continue; }
+            let program = std::fs::read(&path).ok().and_then(|b| read(&b)).or_else(|| {
+                let (name, mut target) = (wide(&path.to_string_lossy()), [0u16; 1024]);
+                let told = unsafe { file.Load(PCWSTR(name.as_ptr()), STGM_READ).is_ok() && link.GetPath(&mut target, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32).is_ok() };
+                told.then(|| until_zero(&target))
+            });
+            found.push((path.file_stem().unwrap_or_default().to_string_lossy().into_owned(), full_path(&program.unwrap_or_default())));
+        }
+    }
+    found
+}
+/// A path with names such as %ProgramFiles% in it, written out.
+fn full_path(path: &str) -> String {
+    let mut out = path.to_string();
+    while let Some((before, rest)) = out.split_once('%').map(|(a, b)| (a.to_string(), b.to_string())) {
+        let Some((name, after)) = rest.split_once('%') else { break };
+        let Ok(value) = std::env::var(name) else { break };
+        out = format!("{before}{value}{after}");
+        if out.len() > 4000 { break; }
+    }
+    out
 }
 
 // ---- Storage ----
@@ -178,7 +330,7 @@ pub fn installed() -> Vec<(String, String)> {
 pub fn known_folder(name: &str) -> Option<PathBuf> {
     let id = match name {
         "Downloads" => FOLDERID_Downloads, "Desktop" => FOLDERID_Desktop, "Documents" => FOLDERID_Documents,
-        "Pictures" => FOLDERID_Pictures, "Videos" => FOLDERID_Videos, "Music" => FOLDERID_Music,
+        "Pictures" => FOLDERID_Pictures, "Videos" => FOLDERID_Videos, "Music" => FOLDERID_Music, "SavedGames" => FOLDERID_SavedGames, "LocalLow" => FOLDERID_LocalAppDataLow,
         "ProgramFiles" => FOLDERID_ProgramFiles, // everyone's: only administrators can write there
         _ => return None,
     };
@@ -190,6 +342,51 @@ pub fn known_folder(name: &str) -> Option<PathBuf> {
     }
 }
 
+/// Whether Windows writes down when a file is opened. Where it does not, the dates only say when something was changed.
+/// The lowest bit turns it off, whoever decided that: the person, or Windows itself for large drives.
+/// https://learn.microsoft.com/openspecs/windows_protocols/ms-fsa/4e3695bd-7574-4f24-a223-b4679c065b63
+pub fn notes_use() -> bool { keeps_use(registry_number(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\FileSystem", "NtfsDisableLastAccessUpdate")) }
+fn keeps_use(setting: Option<u64>) -> bool { setting.unwrap_or(0) & 1 == 0 }
+
+/// The number of the drive and of the file or folder on it. Another folder that took over the name has another number.
+pub fn which(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    let file = std::fs::OpenOptions::new().access_mode(0).share_mode(7).custom_flags(0x0220_0000).open(path).ok()?; // a folder too, and a link itself instead of where it leads
+    let mut said = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(windows::Win32::Foundation::HANDLE(file.as_raw_handle()), &mut said) }.ok()?;
+    Some((said.dwVolumeSerialNumber, (said.nFileIndexHigh as u64) << 32 | said.nFileIndexLow as u64))
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum May { Yes, WithAdmin, InUse, No }
+/// Whether this person may take a file or folder away from where it is. Asks for the right to it and lets go again: nothing is changed.
+pub fn may_move(path: &Path) -> May {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x1_0000;
+    match std::fs::OpenOptions::new().access_mode(DELETE).share_mode(7).custom_flags(0x0220_0000).open(path).map_err(|e| e.raw_os_error()) {
+        Ok(_) => May::Yes,
+        Err(Some(5)) => May::WithAdmin, // access denied
+        Err(Some(32 | 33)) => May::InUse, // a program holds it
+        Err(_) => May::No,
+    }
+}
+/// Whether this person is an administrator, who answers Windows' question for rights with a click. When another person must type a
+/// password instead, that person does the moving, and it would end up in their Recycle Bin.
+pub fn is_admin() -> bool {
+    use windows::Win32::{Foundation::HANDLE, Security::{GetTokenInformation, TokenElevationType, TokenElevationTypeFull, TokenElevationTypeLimited, TOKEN_ELEVATION_TYPE, TOKEN_QUERY}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
+    let (mut token, mut kind, mut size) = (HANDLE::default(), TOKEN_ELEVATION_TYPE(0), 0);
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() { return false; }
+        let read = GetTokenInformation(token, TokenElevationType, Some(&mut kind as *mut _ as *mut c_void), std::mem::size_of_val(&kind) as u32, &mut size).is_ok();
+        let _ = CloseHandle(token);
+        read && (kind == TokenElevationTypeLimited || kind == TokenElevationTypeFull)
+    }
+}
+/// Whether other people have an account that was used on this PC. Their programs are not all in the lists this person can read.
+pub fn shared_pc() -> bool { registry_keys(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList").iter().filter(|k| k.starts_with("S-1-5-21-") || k.starts_with("S-1-12-1-")).count() > 1 }
+fn is_fixed(root: &str) -> bool { const FIXED: u32 = 3; let root = wide(root); unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == FIXED } }
+/// Whether a file that is not found is really gone. On a drive that is not connected, or in a network, that cannot be known.
+pub fn is_gone(path: &str) -> bool { path.get(1..3) == Some(":\\") && is_fixed(&path[..3]) && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) }
+
 /// The drives inside this PC as (name, size, free).
 pub fn drives() -> Vec<(String, u64, u64)> {
     let all = unsafe { GetLogicalDrives() };
@@ -197,11 +394,8 @@ pub fn drives() -> Vec<(String, u64, u64)> {
         let name = format!("{}:", (b'A' + i) as char);
         let root = wide(&format!("{name}\\"));
         let (mut total, mut free) = (0, 0);
-        const FIXED: u32 = 3;
-        unsafe {
-            if GetDriveTypeW(PCWSTR(root.as_ptr())) != FIXED { return None; }
-            GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut total), Some(&mut free)).ok()?;
-        }
+        if !is_fixed(&format!("{name}\\")) { return None; }
+        unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut total), Some(&mut free)) }.ok()?;
         Some((name, total, free))
     }).collect()
 }
@@ -227,6 +421,7 @@ pub fn bin_room(path: &Path) -> Result<(u64, u64), String> {
         GetVolumePathNameW(PCWSTR(file.as_ptr()), &mut root).map_err(|_| NONE)?;
         GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut volume).map_err(|_| NONE)?;
     }
+    if !is_fixed(&until_zero(&root)) { return Err(NONE.into()); } // Windows deletes for good on memory sticks and in networks
     let name = until_zero(&volume); // "\\?\Volume{guid}\"
     let id = name.find('{').zip(name.find('}')).map(|(a, b)| &name[a..=b]).ok_or(NONE)?;
     let key = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{id}");
@@ -264,18 +459,31 @@ impl IFileOperationProgressSink_Impl for OnlyToBin_Impl {
 }
 
 /// Moves files and folders to the Recycle Bin, or leaves them where they are. On a thread that does nothing else with Windows' shell.
-pub fn recycle(paths: &[PathBuf]) -> Result<(), String> {
+/// With `admin`, Windows asks for administrator rights first. Without an answer nothing is moved.
+/// https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags
+pub fn recycle(paths: &[PathBuf], admin: bool) -> Result<(), String> {
     let said = |e: windows::core::Error| e.message().to_string();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let work: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(said)?;
-        work.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD).map_err(said)?;
+        let quiet = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD;
+        // Windows' own question for rights comes although errors are silent, and at once instead of after a question whether to ask.
+        work.SetOperationFlags(if admin { quiet | FOFX_SHOWELEVATIONPROMPT | FOFX_REQUIREELEVATION } else { quiet }).map_err(said)?;
+        if admin { let _ = work.SetOwnerWindow(GetForegroundWindow()); } // without a window in front the question only blinks on the taskbar
         let guard: IFileOperationProgressSink = OnlyToBin.into();
+        let mut count = 0;
         for path in paths {
             let name = wide(&path.to_string_lossy());
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(name.as_ptr()), None) { work.DeleteItem(&item, &guard).map_err(said)?; } // one that is gone already needs no moving
+            match SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(name.as_ptr()), None) {
+                Ok(item) => { work.DeleteItem(&item, &guard).map_err(said)?; count += 1; }
+                Err(_) if std::fs::symlink_metadata(path).is_ok() && name.len() > 260 => return Err("its path is too long for the Recycle Bin, so it was left alone".into()),
+                Err(_) => {} // one that is gone already needs no moving
+            }
         }
-        work.PerformOperations().map_err(said)
+        if count == 0 { return Err("Windows could not open it, so it was left alone".into()); }
+        work.PerformOperations().map_err(said)?;
+        if admin && work.GetAnyOperationsAborted().is_ok_and(|a| a.as_bool()) { return Err("Windows was not given administrator rights, so it was left alone".into()); }
+        Ok(())
     }
 }
 
@@ -310,6 +518,11 @@ fn windows() -> Vec<(HWND, String)> {
     }).collect()
 }
 
+/// The files of everything that runs, with or without a window. Of a few that belong to Windows only the name is known.
+pub fn running_files() -> Vec<String> {
+    let files: BTreeMap<String, String> = running_programs().into_iter().map(|(id, name)| file_of(id).unwrap_or(name)).map(|f| (f.to_lowercase(), f)).collect();
+    files.into_values().collect()
+}
 /// The files of all programs with a window.
 pub fn programs() -> Vec<String> {
     let files: BTreeMap<String, String> = windows().into_iter().map(|(_, file)| (file.to_lowercase(), file)).collect();
@@ -317,7 +530,9 @@ pub fn programs() -> Vec<String> {
 }
 
 /// The name a program file gives itself.
-pub fn description(file: &str) -> Option<String> {
+pub fn description(file: &str) -> Option<String> { says(file, "FileDescription") }
+/// What a program file says of itself: "ProductName", "CompanyName" and so on.
+pub fn says(file: &str, what: &str) -> Option<String> {
     let file = wide(file);
     unsafe {
         let size = GetFileVersionInfoSizeW(PCWSTR(file.as_ptr()), None);
@@ -334,18 +549,34 @@ pub fn description(file: &str) -> Option<String> {
         // The languages it has names in, then those that are usual when it doesn't say.
         let own = value("\\VarFileInfo\\Translation").map(|t| format!("{:04x}{:04x}", t[0], *t.get(1).unwrap_or(&0x04b0)));
         own.into_iter().chain(["040904b0", "040904e4", "04090000"].map(String::from))
-            .find_map(|l| value(&format!("\\StringFileInfo\\{l}\\FileDescription")).map(until_zero))
+            .find_map(|l| value(&format!("\\StringFileInfo\\{l}\\{what}")).map(until_zero))
             .map(|name| name.trim().to_string()).filter(|name| !name.is_empty())
     }
+}
+
+/// The same, read from the file again only when that has changed: a page asks for the same programs each time.
+fn known_description(file: &str) -> Option<String> {
+    static KEPT: Mutex<BTreeMap<String, (SystemTime, Option<String>)>> = Mutex::new(BTreeMap::new());
+    let Some(time) = std::fs::metadata(file).ok().and_then(|m| m.modified().ok()) else { return description(file) };
+    let mut kept = lock(&KEPT);
+    if let Some((_, name)) = kept.get(file).filter(|(t, _)| *t == time) { return name.clone(); }
+    let name = description(file);
+    if kept.len() > 500 { kept.clear(); }
+    kept.insert(file.into(), (time, name.clone()));
+    name
 }
 
 /// The programs with a window as (id, name, megabytes of memory).
 pub fn apps() -> Vec<(String, String, u64)> {
     let mut seen = HashSet::new();
     let mut found: Vec<(String, String, u64)> = windows().into_iter().filter(|(_, file)| seen.insert(stem(file).to_lowercase()))
-        .map(|(_, file)| (stem(&file).to_string(), description(&file).unwrap_or_else(|| stem(&file).to_string()), 0)).collect();
-    for (id, name) in running_programs() {
-        if let Some(app) = found.iter_mut().find(|a| a.0.eq_ignore_ascii_case(stem(&name))) { app.2 += unsafe { memory_of(id) }; }
+        .map(|(_, file)| (stem(&file).to_string(), known_description(&file).unwrap_or_else(|| stem(&file).to_string()), 0)).collect();
+    // Only the numbers of all that runs: the list that `running_programs` reads costs several times as much.
+    let (mut ids, mut size) = (vec![0u32; 4096], 0u32);
+    if !unsafe { K32EnumProcesses(ids.as_mut_ptr(), ids.len() as u32 * 4, &mut size) }.as_bool() { size = 0; }
+    for id in &ids[..size as usize / 4] {
+        let Some(file) = file_of(*id) else { continue }; // what may not be asked for its name does not tell its memory either
+        if let Some(app) = found.iter_mut().find(|a| a.0.eq_ignore_ascii_case(stem(&file))) { app.2 += unsafe { memory_of(*id) }; }
     }
     for app in &mut found { app.2 /= 1 << 20; }
     found
@@ -372,6 +603,14 @@ unsafe fn memory_of(id: u32) -> u64 {
     let ok = GetProcessMemoryInfo(process, &mut m as *mut _ as *mut PROCESS_MEMORY_COUNTERS, size).is_ok();
     let _ = CloseHandle(process);
     if ok { m.PrivateUsage as u64 } else { 0 }
+}
+
+/// The most memory this program ever held at once.
+#[cfg(test)]
+pub fn most_memory() -> u64 {
+    let mut m = PROCESS_MEMORY_COUNTERS::default();
+    unsafe { let _ = GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut m, size_of::<PROCESS_MEMORY_COUNTERS>() as u32); }
+    m.PeakWorkingSetSize as u64
 }
 
 /// Asks a program to close, as its X button does.
@@ -497,4 +736,61 @@ pub fn notice(title: &str, text: &str) {
         }
         let _ = DestroyWindow(owner);
     });
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    /// A shortcut as Windows writes it, to a path on a drive or to one with variables.
+    fn link(flags: u32, path: &str, variables: &str) -> Vec<u8> {
+        let mut b = vec![0u8; 0x4C];
+        b[0] = 0x4C;
+        b[20..24].copy_from_slice(&flags.to_le_bytes());
+        if flags & 1 != 0 { b.extend([3, 0, 7, 7, 7]); }
+        if flags & 2 != 0 {
+            let end = 28 + path.len() as u32 + 1; // the head, the path, and an empty text after it
+            for n in [end + 1, 28, 1, 0, 28, 0, end] { b.extend(n.to_le_bytes()); }
+            b.extend(path.bytes().chain([0, 0]));
+        }
+        if flags & 4 != 0 { b.extend([2, 0, b'a', 0, b'b', 0]); }
+        if flags & 0x200 != 0 {
+            b.extend([8, 0, 0, 0, 1, 2, 3, 4]); // a block that says nothing here
+            b.extend([0x314u32, 0xA000_0001].iter().flat_map(|n| n.to_le_bytes()));
+            b.extend([0u8; 260]);
+            let wide: Vec<u8> = variables.encode_utf16().chain(std::iter::repeat(0)).take(260).flat_map(u16::to_le_bytes).collect();
+            b.extend(wide);
+        }
+        b.extend([0u8; 4]);
+        b
+    }
+
+    #[test]
+    fn a_shortcut_says_itself_what_it_starts() {
+        let path = "C:\\Quarkle\\paint.exe";
+        assert_eq!(target_in(&link(0x83, path, "")).as_deref(), Some(path));
+        assert_eq!(target_in(&link(0x82, path, "")).as_deref(), Some(path));
+        assert_eq!(target_in(&link(0x287, path, "%ProgramFiles%\\Quarkle\\paint.exe")).as_deref(), Some("%ProgramFiles%\\Quarkle\\paint.exe"));
+        // Then Windows is asked: no path, one of the installer, letters of an unknown alphabet, another PC.
+        for odd in [link(0x81, "", ""), link(0x1083, path, ""), link(0x83, "C:\\M\u{e5}lar\\paint.exe", ""), link(0x83, "\\\\nas\\paint.exe", ""), link(0x281, "", "")] { assert_eq!(target_in(&odd), None); }
+        // Cut off anywhere, or with any number in it made as large as it can be, it is only a shortcut that says nothing or something else.
+        let whole = link(0x287, path, "%ProgramFiles%\\Quarkle\\paint.exe");
+        for n in 0..whole.len() { target_in(&whole[..n]); }
+        for whole in [whole, link(0x83, path, "")] {
+            for n in 0..whole.len() - 4 { let mut bad = whole.clone(); bad[n..n + 4].fill(0xFF); target_in(&bad); }
+        }
+    }
+
+    #[test]
+    #[ignore = "compares the shortcuts of this PC with what Windows says, only reading"]
+    fn shortcuts_are_read_as_windows_reads_them() {
+        let clock = std::time::Instant::now();
+        let ours = shortcuts();
+        let took = clock.elapsed();
+        let theirs = shortcuts_by(|_| None);
+        let other: Vec<_> = ours.iter().zip(&theirs).filter(|(a, b)| !a.0.eq(&b.0) || !a.1.eq_ignore_ascii_case(&b.1)).collect();
+        println!("{} shortcuts in {took:?}, and by Windows in {:?}. Not the same: {}", ours.len(), clock.elapsed() - took, other.len());
+        for (a, b) in other { println!("  {} | {}", a.1, b.1); }
+        assert_eq!(ours.len(), theirs.len());
+    }
 }

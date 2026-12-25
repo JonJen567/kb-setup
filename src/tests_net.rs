@@ -90,6 +90,98 @@ fn nanoleaf_panels() {
     assert_eq!((ear.recv(&mut buf).unwrap(), buf[1]), (18, 2));
     d.release().unwrap();
     assert_eq!(lock(&log).last().unwrap(), r#"PUT /api/v1/abc123/effects {"select":"Northern Lights"}"#); // what it showed before
+
+    // An answer without an end is not taken as it is.
+    let many: Vec<Value> = (0..2000).map(|n| json!({ "panelId": n, "x": n, "y": 0, "shapeType": 7 })).collect();
+    assert_eq!(lamps::panels(&many.into()).as_array().unwrap().len(), 500);
+}
+
+/// Someone chooses a scene in the lamp's own app while KB.Setup drives it.
+#[test]
+fn nanoleaf_is_taken_back_for_new_colours_only() {
+    let shows = Arc::new(Mutex::new("Forest".to_string()));
+    let now = shows.clone();
+    let (log, _) = web("127.0.0.50:16021", move |method, path, body| match (method, path) {
+        ("GET", "/api/v1/key/effects/select") => (200, json!(*lock(&now)).to_string()),
+        ("GET", "/api/v1/key/state") => (200, json!({ "on": { "value": false }, "brightness": { "value": 40, "max": 100, "min": 0 }, "hue": { "value": 1 } }).to_string()),
+        ("PUT", "/api/v1/key/effects") => { if body.contains("extControl") { *lock(&now) = "*ExtControl*".into(); } (204, String::new()) }
+        _ => (204, String::new()),
+    });
+    let ear = UdpSocket::bind("127.0.0.50:60222").unwrap();
+    ear.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    let spec = json!({ "id": "nanoleaf-1", "brand": "nanoleaf", "ip": "127.0.0.50", "key": "key", "name": "Shapes", "panels": [[7, 0.0, 0.5]] });
+    let (_, mut d) = lamps::device(&spec, &no_home()).unwrap();
+    let taken = || lock(&log).iter().filter(|l| l.contains("extControl")).count();
+    let (red, blue) = ([[255.0, 0.0, 0.0]], [[0.0, 0.0, 255.0]]);
+    d.connect().unwrap();
+    d.send(&red).unwrap();
+    d.check().unwrap();
+    d.send(&blue).unwrap();
+    assert_eq!(taken(), 1, "still ours, so nothing is asked for again");
+
+    *lock(&shows) = "Northern Lights".into();
+    d.check().unwrap();
+    d.send(&blue).unwrap(); // sent again now and then: the scene that someone chose stays
+    assert_eq!(taken(), 1);
+    d.send(&red).unwrap();
+    assert_eq!((taken(), lock(&shows).as_str()), (2, "*ExtControl*"));
+    d.check().unwrap();
+    d.send(&blue).unwrap();
+    assert_eq!(taken(), 2, "once is enough");
+
+    // It connects again after a while without network. What it showed at first is what it gets back, as bright, and off.
+    d.close();
+    d.connect().unwrap();
+    d.release().unwrap();
+    let last: Vec<String> = lock(&log).iter().rev().take(2).cloned().collect();
+    assert_eq!(last[1], r#"PUT /api/v1/key/effects {"select":"Forest"}"#);
+    let state: Value = serde_json::from_str(last[0].strip_prefix("PUT /api/v1/key/state ").unwrap()).unwrap();
+    assert_eq!(state, json!({ "on": { "value": false }, "brightness": { "value": 40 } }));
+}
+
+/// A lamp that was switched off by hand must not come on because Home Assistant started again.
+#[test]
+fn a_lamp_in_home_assistant_is_not_told_twice() {
+    let way = Arc::new(Mutex::new("off".to_string())); // what is said about the lamp, or nothing: Home Assistant itself is not there
+    let now = way.clone();
+    let (log, port) = web("127.0.0.1:0", move |_, path, _| match (lock(&now).as_str(), path) {
+        ("", _) => (502, "{}".into()),
+        (state, "/api/states/light.desk") => (200, json!({ "entity_id": "light.desk", "state": state, "attributes": {} }).to_string()),
+        _ => (200, "[]".into()),
+    });
+    let h = Arc::new(Home::new(json!({ "url": format!("http://127.0.0.1:{port}"), "token": "a-token-that-is-long-enough" })));
+    let (_, mut d) = lamps::device(&json!({ "id": "ha-light-desk", "brand": "ha", "entity": "light.desk", "name": "Desk", "color": true, "dimmable": true }), &h).unwrap();
+    let told = || lock(&log).iter().filter(|l| l.contains("/turn_")).count();
+    let red = [[255.0, 0.0, 0.0]];
+    d.connect().unwrap();
+    d.send(&red).unwrap();
+    assert_eq!(told(), 1);
+    lock(&way).clear();
+    assert!(d.check().is_err());
+    d.close();
+    *lock(&way) = "unavailable".into(); // it has just started, and does not know its lamps yet
+    assert!(d.connect().is_err());
+    *lock(&way) = "off".into();
+    d.connect().unwrap();
+    d.send(&red).unwrap();
+    assert_eq!(told(), 1, "nothing new to say");
+    d.send(&[[0.0, 0.0, 255.0]]).unwrap();
+    assert_eq!(told(), 2);
+    // The lamp itself lost its power: it comes back as it likes, so it is told.
+    *lock(&way) = "unavailable".into();
+    assert!(d.check().is_err());
+    d.close();
+    *lock(&way) = "on".into();
+    d.connect().unwrap();
+    d.send(&[[0.0, 0.0, 255.0]]).unwrap();
+    assert_eq!(told(), 3);
+    // An order that did not arrive is given again.
+    lock(&way).clear();
+    assert!(d.send(&red).is_err());
+    *lock(&way) = "on".into();
+    d.connect().unwrap();
+    d.send(&red).unwrap();
+    assert_eq!(lock(&log).iter().filter(|l| l.contains("/turn_") && l.contains("[255,0,0]")).count(), 3);
 }
 
 #[test]

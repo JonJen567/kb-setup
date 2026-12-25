@@ -1,10 +1,10 @@
 //! The devices this app drives itself, over USB. OpenRGB takes care of all others.
 use crate::color::Rgb;
 use crate::engine::{Device, Info};
-use crate::util::{lock, now, sleep, text, Res};
+use crate::util::{lock, sleep, text, ticks, usb_text, Res};
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock};
 
 const NOT_HERE: &str = "Not connected";
 fn bytes(rgb: &Rgb) -> [u8; 3] { rgb.map(|c| c as u8) }
@@ -22,20 +22,22 @@ fn plugged() -> Vec<u16> {
 }
 
 /// The connected HID devices. They are only asked what they are again after something was plugged in or out.
-fn all() -> Res<Vec<DeviceInfo>> {
-    static LIST: Mutex<(u64, Vec<u16>, Vec<DeviceInfo>)> = Mutex::new((0, Vec::new(), Vec::new()));
+fn all() -> Res<Arc<Vec<DeviceInfo>>> {
+    static LIST: Mutex<(u64, Vec<u16>, Option<Arc<Vec<DeviceInfo>>>)> = Mutex::new((0, Vec::new(), None));
     let mut list = lock(&LIST);
-    if now() >= list.0 + 2000 {
+    if ticks() >= list.0 + 2000 {
         let names = plugged();
-        if names != list.1 || list.2.is_empty() {
-            list.2 = HidApi::new().map_err(text)?.device_list().cloned().collect();
+        if names != list.1 || list.2.as_ref().is_none_or(|l| l.is_empty()) {
+            list.2 = Some(Arc::new(HidApi::new().map_err(text)?.device_list().cloned().collect()));
             list.1 = names;
         }
-        list.0 = now();
+        list.0 = ticks();
     }
-    Ok(list.2.clone())
+    Ok(list.2.clone().unwrap_or_default())
 }
-fn find(wanted: impl Fn(&DeviceInfo) -> bool) -> Res<DeviceInfo> { all()?.into_iter().find(|d| wanted(d)).ok_or_else(|| NOT_HERE.into()) }
+fn find(wanted: impl Fn(&DeviceInfo) -> bool) -> Res<DeviceInfo> { all()?.iter().find(|d| wanted(d)).cloned().ok_or_else(|| NOT_HERE.into()) }
+/// Whether it has gone. When Windows does not tell what is there, nothing has.
+pub fn gone(wanted: impl Fn(&DeviceInfo) -> bool) -> bool { all().is_ok_and(|here| !here.iter().any(wanted)) }
 /// Opening a device needs the library, which would list everything again each time, so one is kept for this.
 fn open(found: &DeviceInfo) -> Res<HidDevice> {
     static LIBRARY: OnceLock<HidApi> = OnceLock::new();
@@ -66,10 +68,11 @@ static TAKEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static LEFT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Goes up when either list changes: who drives what then has to be looked at again.
 pub static CHANGES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+fn usb_of(d: &DeviceInfo) -> String { usb_text(d.vendor_id(), d.product_id()) }
 fn note(list: &Mutex<Vec<String>>, d: &DeviceInfo) {
-    let id = format!("vid_{:04x}&pid_{:04x}", d.vendor_id(), d.product_id());
+    let id = usb_of(d);
     let mut list = lock(list);
-    if !list.contains(&id) { list.push(id); CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    if !list.contains(&id) { list.push(id); CHANGES.fetch_add(1, Ordering::Relaxed); }
 }
 fn take(d: &DeviceInfo) { note(&TAKEN, d); }
 fn leave(d: &DeviceInfo) { note(&LEFT, d); }
@@ -82,10 +85,9 @@ pub fn is_ours(kind: Option<&str>, name: &str, location: &str) -> bool {
     if on(&TAKEN) { return true; }
     if on(&LEFT) { return false; }
     if l.is_empty() && kind == Some("keyboard") && name.to_lowercase().contains("logitech") {
-        let here: Vec<_> = all().unwrap_or_default().into_iter().filter(is_keyboard).collect();
-        return here.iter().any(|d| !lock(&LEFT).contains(&format!("vid_{:04x}&pid_{:04x}", d.vendor_id(), d.product_id())));
+        return list().iter().filter(|d| is_keyboard(d)).any(|d| !lock(&LEFT).contains(&usb_of(d)));
     }
-    own_driver(&l) || crate::devfile::files().iter().any(|f| l.contains(&format!("vid_{:04x}&pid_{:04x}", f.vid, f.pid))) // a device file wins over OpenRGB too
+    own_driver(&l) || crate::devfile::files().iter().any(|f| l.contains(&usb_text(f.vid, f.pid))) // a device file wins over OpenRGB too
 }
 /// The devices that one of the drivers here is made for.
 pub fn own_driver(usb: &str) -> bool {
@@ -93,12 +95,26 @@ pub fn own_driver(usb: &str) -> bool {
         .iter().any(|id| usb.contains(id))
 }
 
+/// What the drivers need of an opened device. The tests have a stand-in for one.
+pub trait Wire: Send {
+    fn write(&self, bytes: &[u8]) -> Res<()>;
+    fn feature(&self, bytes: &[u8]) -> Res<()>;
+    /// Waits at most so many ms for what it sends. 0 bytes: nothing came.
+    fn read(&self, to: &mut [u8], ms: i32) -> Res<usize>;
+}
+impl Wire for HidDevice {
+    fn write(&self, bytes: &[u8]) -> Res<()> { HidDevice::write(self, bytes).map(|_| ()).map_err(text) }
+    fn feature(&self, bytes: &[u8]) -> Res<()> { self.send_feature_report(bytes).map_err(text) }
+    fn read(&self, to: &mut [u8], ms: i32) -> Res<usize> { self.read_timeout(to, ms).map_err(text) }
+}
+
 // ---- Logitech ----
 
 /// Minimal HID++ 2.0 transport (Logitech's vendor protocol).
 /// Feature indexes differ per device and firmware, so they are always looked up.
-struct Hidpp { hid: HidDevice, index: u8 }
+struct Hidpp { hid: Box<dyn Wire>, index: u8 }
 const LACKS: &str = "Device lacks feature ";
+const SAID_NO: &str = "The device said no";
 const BUSY: u8 = 8;
 const SW_ID: u8 = 0x0a; // tags our requests so replies meant for other software are ignored
 
@@ -121,20 +137,20 @@ impl Hidpp {
         let mut buf = [0u8; 20];
         buf[..4].copy_from_slice(&[0x11, self.index, feature, function << 4 | SW_ID]);
         buf[4..4 + params.len()].copy_from_slice(params);
-        self.hid.write(&buf).map(|_| ()).map_err(text)
+        self.hid.write(&buf)
     }
 
     /// Sends a request and waits for its reply, the 16 parameter bytes.
     /// The time allows for a wireless device waking from sleep.
     fn request(&self, feature: u8, function: u8, params: &[u8]) -> Res<Vec<u8>> {
         let mut r = [0u8; 64];
-        while self.hid.read_timeout(&mut r, 1).map_err(text)? > 0 {} // old replies
+        while self.hid.read(&mut r, 1)? > 0 {} // old replies
         self.send(feature, function, params)?;
         let tag = function << 4 | SW_ID;
-        let deadline = now() + 2500;
+        let deadline = ticks() + 2500;
         let mut busy = false;
-        while now() < deadline {
-            let n = self.hid.read_timeout(&mut r, deadline.saturating_sub(now()).max(1) as i32).map_err(text)?;
+        while ticks() < deadline {
+            let n = self.hid.read(&mut r, deadline.saturating_sub(ticks()).max(1) as i32)?;
             if n < 5 || r[1] != self.index { continue; }
             if r[2] == 0xff && r[3] == feature && r[4] == tag && r[5] == BUSY { // it is still at work on something else
                 busy = true;
@@ -142,7 +158,7 @@ impl Hidpp {
                 self.send(feature, function, params)?;
                 continue;
             }
-            if r[2] == 0xff && r[3] == feature && r[4] == tag { return Err(format!("The device said no (code {})", r[5])); }
+            if r[2] == 0xff && r[3] == feature && r[4] == tag { return Err(format!("{SAID_NO} (code {})", r[5])); }
             if r[2] == feature && r[3] == tag { return Ok([&r[4..n], &[0; 16]].concat()); }
         }
         Err(if busy { "Busy with another program, such as G HUB. Close that one" } else { "Asleep or switched off" }.into())
@@ -204,18 +220,17 @@ impl Keyboard {
 impl Device for Keyboard {
     fn connect(&mut self) -> Res<()> {
         let found = find(is_keyboard)?;
-        let dev = Hidpp { hid: open(&found)?, index: 0xff };
+        let dev = Hidpp { hid: Box::new(open(&found)?), index: 0xff };
         let features = dev.feature(0x8071).and_then(|e| Ok((e, dev.feature(0x8081)?)));
         if features.as_ref().is_err_and(|e| e.starts_with(LACKS)) { leave(&found); }
         let (effects, keys) = features?;
         take(&found);
         if let Some(name) = dev.name() { lock(&self.info).name = name; }
-        if found.product_id() != G815 { // the table was made for that one
-            let told: Res<Vec<_>> = (0..3).map(|part| dev.request(keys, 0, &[0, 0, part])).collect();
-            let (columns, places) = told.ok().and_then(|t| columns_of(&t)).unwrap_or_else(|| (key_columns(), Keyboard::info().positions));
-            self.columns = columns;
-            lock(&self.info).positions = places;
-        }
+        let ask = || (0..3).map(|part| dev.request(keys, 0, &[0, 0, part])).collect::<Res<Vec<_>>>().ok();
+        let told = if found.product_id() == G815 { None } else { ask() }; // the table was made for that one
+        let (columns, places) = told.and_then(|t| columns_of(&t)).unwrap_or_else(|| (key_columns(), Keyboard::info().positions));
+        self.columns = columns;
+        lock(&self.info).positions = places;
         dev.request(effects, 5, &[1, 3, 5])?; // stop the onboard effect
         self.dev = Some((dev, effects, keys));
         Ok(())
@@ -282,12 +297,13 @@ impl MouseLink {
 /// A Logitech mouse, by cable or through its receiver: its DPI (feature 0x2201) and, if it has one, its light (0x8070).
 /// `wanted` is the DPI chosen in the app. It is never written to the mouse's own memory, so it is set again
 /// each time the mouse connects. The DPI button on the mouse still works and wins until then.
-pub struct Mouse { link: Mutex<Option<MouseLink>>, pub wanted: Mutex<Option<i64>>, pub info: Arc<Mutex<Info>> }
+pub struct Mouse { link: Mutex<Option<MouseLink>>, linked: AtomicBool, pub wanted: Mutex<Option<i64>>, pub info: Arc<Mutex<Info>> }
 impl Mouse {
     pub fn new(wanted: Option<i64>) -> Mouse {
-        Mouse { link: Mutex::default(), wanted: Mutex::new(wanted), info: Arc::new(Mutex::new(Info::new("mouse", "Logitech mouse", vec![0.75], 250, 30000))) } // slower than the rest, to spare the battery
+        Mouse { link: Mutex::default(), linked: AtomicBool::new(false), wanted: Mutex::new(wanted), info: Arc::new(Mutex::new(Info::new("mouse", "Logitech mouse", vec![0.75], 250, 30000))) } // slower than the rest, to spare the battery
     }
-    pub fn connected(&self) -> bool { lock(&self.link).is_some() }
+    /// Asked often, also while the mouse takes its time to answer something else, which keeps `link` busy.
+    pub fn connected(&self) -> bool { self.linked.load(Ordering::Relaxed) }
 
     /// The first mouse that answers. A receiver can have more than one device, and a keyboard has no DPI.
     fn reach() -> Res<(Hidpp, u8)> {
@@ -296,7 +312,7 @@ impl Mouse {
             let places: &[u8] = match found.product_id() { 0xc52b | 0xc548 => &[1, 2, 3, 4, 5, 6], 0xc500..=0xc5ff => &[1, 2], _ => &[0xff] };
             for index in places {
                 let Ok(hid) = open(found) else { continue };
-                let dev = Hidpp { hid, index: *index };
+                let dev = Hidpp { hid: Box::new(hid), index: *index };
                 match dev.feature(0x2201) { Ok(sensor) => { take(found); return Ok((dev, sensor)); } Err(e) => if why == NOT_HERE || e.starts_with("Asleep") { why = e } }
             }
         }
@@ -313,10 +329,9 @@ impl Mouse {
         *lock(&self.wanted) = Some(dpi);
         Ok(answer)
     }
-}
-impl Device for Arc<Mouse> {
-    fn connect(&mut self) -> Res<()> {
-        let (dev, sensor) = Mouse::reach()?;
+
+    /// Everything about the mouse that has answered. It can take seconds, so nothing that others wait for is locked meanwhile.
+    fn begin(&self, dev: Hidpp, sensor: u8) -> Res<()> {
         let power = [0x1001, 0x1004, 0x1000].into_iter().find_map(|kind| dev.feature(kind).ok().map(|at| (kind, at)));
         let effects = match dev.feature(0x8070) {
             Ok(at) => {
@@ -326,17 +341,24 @@ impl Device for Arc<Mouse> {
             }
             Err(_) => None,
         };
+        let name = dev.name();
         {
             let mut info = lock(&self.info);
             info.positions = if effects.is_some() { vec![0.75] } else { Vec::new() }; // without a light it is no part of the lights
-            if let Some(name) = dev.name() { info.name = name; }
+            if let Some(name) = name { info.name = name; }
         }
         let range = range_from(&dev.request(sensor, 1, &[0])?).ok_or("The mouse gave no DPI range")?;
         let link = MouseLink { dev, effects, power, sensor, range };
-        if let Some(dpi) = *lock(&self.wanted) { link.write_dpi(dpi)?; }
+        // The DPI may have been chosen for another mouse. One that this mouse cannot have, or does not take, is no reason to do without it.
+        let wanted = lock(&self.wanted).filter(|dpi| allowed_dpi(&(*dpi).into(), range).is_ok());
+        if let Some(Err(e)) = wanted.map(|dpi| link.write_dpi(dpi)) { if !e.starts_with(SAID_NO) { return Err(e); } }
         *lock(&self.link) = Some(link);
+        self.linked.store(true, Ordering::Relaxed);
         Ok(())
     }
+}
+impl Device for Arc<Mouse> {
+    fn connect(&mut self) -> Res<()> { let (dev, sensor) = Mouse::reach()?; self.begin(dev, sensor) }
 
     fn send(&mut self, colors: &[Rgb]) -> Res<()> {
         let link = lock(&self.link);
@@ -366,7 +388,15 @@ impl Device for Arc<Mouse> {
         let Some((effects, _)) = l.effects else { return Ok(()) };
         l.dev.request(effects, 8, &[0, 0]).map(|_| ())
     }
-    fn close(&mut self) { *lock(&self.link) = None; }
+
+    /// A mouse without a light gets no colours, so only this tells that it was away. Then it is connected again, and gets its DPI back.
+    fn check(&mut self) -> Res<()> {
+        let link = lock(&self.link);
+        let l = link.as_ref().ok_or(NOT_HERE)?;
+        if l.effects.is_none() { l.answer()?; }
+        Ok(())
+    }
+    fn close(&mut self) { self.linked.store(false, Ordering::Relaxed); *lock(&self.link) = None; }
 }
 
 // ---- Razer Goliathus Chroma, in both sizes ----
@@ -517,7 +547,7 @@ impl Device for PcLogo {
 
 // ---- For device files (devfile.rs) ----
 
-pub fn list() -> Vec<DeviceInfo> { all().unwrap_or_default() }
+pub fn list() -> Arc<Vec<DeviceInfo>> { all().unwrap_or_default() }
 pub fn open_info(d: &DeviceInfo) -> Res<HidDevice> { open(d) }
 pub fn take_info(d: &DeviceInfo) { take(d) }
 
@@ -554,4 +584,85 @@ pub fn key_column(code: &str) -> Option<f64> {
     let usage = key_usage(code)?;
     let id = if usage >= 224 { usage - 120 } else { usage - 3 };
     ROWS.iter().find_map(|(start, ids)| ids.iter().position(|i| *i == id).map(|at| (start + at as f64).min(LAST as f64)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// A stand-in for a Logitech mouse: it answers as one, and notes each DPI it was given.
+    #[derive(Default)]
+    struct Body { light: bool, highest: i64, stubborn: bool, away: AtomicBool, dpis: Mutex<Vec<i64>>, says: Mutex<VecDeque<Vec<u8>>>, info: OnceLock<Arc<Mutex<Info>>>, waited: AtomicBool }
+    struct Line(Arc<Body>);
+    impl Wire for Line {
+        fn write(&self, b: &[u8]) -> Res<()> {
+            let me = &self.0;
+            if me.away.load(Ordering::Relaxed) { return Err("gone".into()); }
+            if me.info.get().is_some_and(|i| i.try_lock().is_err()) { me.waited.store(true, Ordering::Relaxed); }
+            let two = |n: i64| [(n >> 8) as u8, n as u8];
+            let answer = match (b[2], b[3] >> 4) {
+                (0, 0) => Some(vec![match u16::from_be_bytes([b[4], b[5]]) { 0x2201 => 1, 0x8070 if me.light => 2, 5 => 3, _ => 0 }]),
+                (1, 1) => Some([&[0, 0, 100, 0xe0, 50][..], &two(me.highest)].concat()),
+                (1, 2) => Some([&[0][..], &two(lock(&me.dpis).last().copied().unwrap_or(800))].concat()),
+                (1, 3) => {
+                    let dpi = (b[5] as i64) << 8 | b[6] as i64;
+                    (!me.stubborn && dpi <= me.highest).then(|| { lock(&me.dpis).push(dpi); vec![0] })
+                }
+                (2, _) => Some(vec![1]),
+                (3, 0) => Some(vec![4]),
+                (3, _) => Some(b"Mus2".to_vec()),
+                _ => None,
+            };
+            let mut reply = match answer { Some(a) => [&[0x11, b[1], b[2], b[3]][..], &a].concat(), None => vec![0x11, b[1], 0xff, b[2], b[3], 2] };
+            reply.resize(20, 0);
+            lock(&me.says).push_back(reply);
+            Ok(())
+        }
+        fn feature(&self, _: &[u8]) -> Res<()> { Err("not this way".into()) }
+        fn read(&self, to: &mut [u8], _: i32) -> Res<usize> {
+            if self.0.away.load(Ordering::Relaxed) { return Err("gone".into()); }
+            Ok(lock(&self.0.says).pop_front().map_or(0, |r| { to[..r.len()].copy_from_slice(&r); r.len() }))
+        }
+    }
+    fn plug(mouse: &Arc<Mouse>, body: &Arc<Body>) -> Res<()> { mouse.begin(Hidpp { hid: Box::new(Line(body.clone())), index: 1 }, 1) }
+
+    #[test]
+    fn a_mouse_without_a_light_gets_its_dpi_back_after_it_was_away() {
+        let (mut mouse, body) = (Arc::new(Mouse::new(Some(1200))), Arc::new(Body { highest: 12000, ..Body::default() }));
+        assert!(!mouse.connected());
+        plug(&mouse, &body).unwrap();
+        assert!(mouse.connected() && lock(&mouse.info).positions.is_empty() && lock(&mouse.info).name == "Mus2");
+        for _ in 0..3 { assert!(mouse.send(&[]).is_ok() && mouse.check().is_ok()); }
+        assert_eq!(*lock(&body.dpis), [1200], "once");
+        body.away.store(true, Ordering::Relaxed);
+        assert!(mouse.send(&[]).is_ok() && mouse.check().is_err(), "no colour tells it");
+        mouse.close();
+        assert!(!mouse.connected() && mouse.dpi().is_err());
+        body.away.store(false, Ordering::Relaxed);
+        plug(&mouse, &body).unwrap();
+        assert!(*lock(&body.dpis) == [1200, 1200] && mouse.dpi().unwrap()["dpi"] == 1200);
+    }
+
+    #[test]
+    fn a_dpi_the_mouse_does_not_take_is_no_reason_to_do_without_it() {
+        // Chosen for another mouse, which can do more.
+        for body in [Body { highest: 8000, light: true, ..Body::default() }, Body { highest: 30000, stubborn: true, ..Body::default() }] {
+            let (mouse, body) = (Arc::new(Mouse::new(Some(25600))), Arc::new(body));
+            plug(&mouse, &body).unwrap();
+            assert!(mouse.connected() && lock(&body.dpis).is_empty());
+            assert_eq!(*lock(&mouse.wanted), Some(25600), "the other one may come back");
+            assert_eq!(mouse.set_dpi(&1600.into()).is_ok(), !body.stubborn);
+        }
+    }
+
+    #[test]
+    fn nobody_waits_for_a_slow_mouse() {
+        let (mouse, body) = (Arc::new(Mouse::new(None)), Arc::new(Body { highest: 8000, ..Body::default() }));
+        let _ = body.info.set(mouse.info.clone());
+        plug(&mouse, &body).unwrap();
+        assert!(!body.waited.load(Ordering::Relaxed), "what it is called is asked while others can read what is known");
+        let _busy = lock(&mouse.link); // as while it is asked something
+        assert!(mouse.connected());
+    }
 }

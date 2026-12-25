@@ -1,9 +1,18 @@
 //! Small things used all over.
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::net::UdpSocket;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Milliseconds since 1970.
+/// Milliseconds since 1970, by the clock of Windows. That one can be set back or forward at any moment, so it is only for what
+/// has to do with the real time. For how long something takes, or when it is due, there is `ticks`.
 pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 }
+/// Milliseconds on a clock that nobody can set. It begins far from 0, as 0 stands for "never" in many places.
+pub fn ticks() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    1_000_000_000 + START.elapsed().as_millis() as u64
+}
+/// The time that moves the effects, in seconds. It is the real one, as the page draws them by the same clock.
+pub fn effect_time() -> f64 { now() as f64 / 1000.0 }
 pub fn sleep(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
 /// Locks, also after another thread failed while holding the lock.
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
@@ -60,6 +69,20 @@ pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
 /// The file name of a Windows path, and the same without its ending.
 pub fn file_name(path: &str) -> &str { path.rsplit('\\').next().unwrap_or(path) }
 pub fn stem(path: &str) -> &str { let n = file_name(path); n.rsplit_once('.').map_or(n, |(s, _)| s) }
+/// Waits for a message from this address that `read` can use, at most so long. Others are passed over.
+pub fn hear<T>(socket: &UdpSocket, ip: &str, ms: u64, mut read: impl FnMut(&[u8]) -> Option<T>) -> Res<Option<T>> {
+    let (until, mut buf) = (ticks() + ms, [0u8; 4096]);
+    while ticks() < until {
+        socket.set_read_timeout(Some(Duration::from_millis(until.saturating_sub(ticks()).max(1)))).map_err(text)?;
+        match socket.recv_from(&mut buf) {
+            Ok((n, from)) => if from.ip().to_string() == ip { if let Some(found) = read(&buf[..n]) { return Ok(Some(found)); } },
+            Err(_) => sleep(20), // nothing yet, or Windows tells that nobody listens there
+        }
+    }
+    Ok(None)
+}
+/// How the paths of USB devices name them.
+pub fn usb_text(vid: u16, pid: u16) -> String { format!("vid_{vid:04x}&pid_{pid:04x}") }
 pub fn is_ipv4(ip: &str) -> bool { ip.parse::<std::net::Ipv4Addr>().is_ok() }
 /// An address in a home network, or this PC. Others are never asked for devices.
 pub fn is_home_ip(ip: &str) -> bool { ip.parse::<std::net::Ipv4Addr>().is_ok_and(|a| a.is_private() || a.is_link_local() || a.is_loopback()) }

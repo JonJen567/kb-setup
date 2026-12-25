@@ -5,7 +5,7 @@
 use crate::color::{round, Rgb};
 use crate::devices::{is_ours, CHANGES};
 use crate::engine::{Device, Info};
-use crate::util::{lock, now, sleep, text, Res};
+use crate::util::{lock, sleep, text, ticks, Res};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
@@ -265,8 +265,8 @@ impl Device for RgbDevice {
                 if !self.still { return Ok(()); } // each write wears its memory a little, and a sunrise would be hundreds
                 if part.written.as_deref() == Some(colors) { return Ok(()); }
                 match &part.waiting {
-                    Some((same, since)) if same == colors => if now() - since < STEADY { return Ok(()); },
-                    _ => { part.waiting = Some((colors.to_vec(), now())); return Ok(()); }
+                    Some((same, since)) if same == colors => if ticks() - since < STEADY { return Ok(()); },
+                    _ => { part.waiting = Some((colors.to_vec(), ticks())); return Ok(()); }
                 }
                 self.link.send(hub.number, MODE, &mode_data(&hub.mode, if hub.mode.color_mode == MODE_COLORS { colors } else { &[] }));
             }
@@ -277,11 +277,11 @@ impl Device for RgbDevice {
             shared
         };
         // The parts of one device send at the same moment. The first waits for the others and takes them along.
-        let wait = { let hub = lock(&hub); if hub.active.len() > 1 { (hub.at + GAP).saturating_sub(now()) } else { 0 } };
+        let wait = { let hub = lock(&hub); if hub.active.len() > 1 { (hub.at + GAP).saturating_sub(ticks()) } else { 0 } };
         if wait > 0 { sleep(wait.min(GAP)); }
         let mut hub = lock(&hub);
         if !hub.ready || !hub.dirty { return Ok(()); }
-        (hub.dirty, hub.at) = (false, now());
+        (hub.dirty, hub.at) = (false, ticks());
         if hub.live && !hub.entered {
             hub.entered = true;
             self.link.send(hub.number, MODE, &mode_data(&hub.mode, &[]));
@@ -371,8 +371,8 @@ impl Session<'_> {
     /// None when it does not answer in time.
     fn ask(&mut self, device: u32, id: u32, data: &[u8]) -> Res<Option<Vec<u8>>> {
         self.rgb.link.send(device, id, data);
-        let until = now() + ANSWER;
-        while now() < until {
+        let until = ticks() + ANSWER;
+        while ticks() < until {
             if let Some((from, what, data)) = self.next()? { if what == id && (id != DATA || from == device) { return Ok(Some(data)); } }
         }
         Ok(None)
@@ -413,7 +413,7 @@ impl Session<'_> {
 impl OpenRgb {
     pub fn new(add: Add, drop: Drop, port: u16) -> OpenRgb {
         OpenRgb { add, drop, port, link: Arc::default(), devices: Mutex::default(), connected: AtomicBool::new(false), skipped: Mutex::default(), stopped: AtomicBool::new(false),
-            together: AtomicBool::new(false), several: AtomicBool::new(false), names: Mutex::new(json!({})), connectors: Mutex::default(), fresh: AtomicBool::new(false), changed: AtomicU64::new(now()) }
+            together: AtomicBool::new(false), several: AtomicBool::new(false), names: Mutex::new(json!({})), connectors: Mutex::default(), fresh: AtomicBool::new(false), changed: AtomicU64::new(ticks()) }
     }
     /// Takes back what `saved` gave.
     pub fn remember(&self, saved: &Value) {
@@ -439,7 +439,7 @@ impl OpenRgb {
 
     pub fn connected(&self) -> bool { self.connected.load(Ordering::Relaxed) }
     /// How long nothing has changed about it.
-    pub fn calm(&self) -> u64 { now().saturating_sub(self.changed.load(Ordering::Relaxed)) }
+    pub fn calm(&self) -> u64 { ticks().saturating_sub(self.changed.load(Ordering::Relaxed)) }
     /// How many devices it gives us.
     pub fn count(&self) -> usize { lock(&self.devices).iter().filter(|d| lock(&lock(&d.part).hub).ready).count() }
     /// Whether it is worth keeping it running.
@@ -454,7 +454,7 @@ impl OpenRgb {
         let (mut skipped, mut several, mut connected) = (Vec::new(), false, Vec::new());
         let mut devices = lock(&self.devices);
         crate::devices::note_openrgb(list.iter().map(|c| c.location.as_str()));
-        self.changed.store(now(), Ordering::Relaxed);
+        self.changed.store(ticks(), Ordering::Relaxed);
         for (number, c) in list.iter().enumerate() {
             if is_ours(kind_of(c.kind), &c.name, &c.location) { continue; }
             if pick_mode(&c.modes).is_some() { connected.extend(connectors(number as u32, c)); }
@@ -471,7 +471,7 @@ impl OpenRgb {
             let (mut before, mut shown) = (usize::try_from(c.active).ok().and_then(|i| c.modes.get(i)).cloned(), false);
             if let Some(old) = old { let mut old = lock(&old); before = old.before.clone().or(before); shown = old.shown; old.ready = false; }
             let live = is_live(mode);
-            let hub = Arc::new(Mutex::new(Hub { ready: true, number: number as u32, mode: mode.clone(), before, live, entered: false, shown, all: vec![Rgb::default(); c.leds], dirty: false, at: now(), active: HashSet::new() }));
+            let hub = Arc::new(Mutex::new(Hub { ready: true, number: number as u32, mode: mode.clone(), before, live, entered: false, shown, all: vec![Rgb::default(); c.leds], dirty: false, at: ticks(), active: HashSet::new() }));
             for (nth, piece) in parts.iter().enumerate() {
                 // By the number of the zone, which stays the same when another strip is plugged in.
                 let id = piece.zone.map_or(base.clone(), |n| format!("{base}-z{n}"));
@@ -519,7 +519,7 @@ impl OpenRgb {
     pub fn run(&self) {
         while !self.stopped.load(Ordering::Relaxed) {
             let _ = self.session();
-            if self.connected.swap(false, Ordering::Relaxed) { self.changed.store(now(), Ordering::Relaxed); }
+            if self.connected.swap(false, Ordering::Relaxed) { self.changed.store(ticks(), Ordering::Relaxed); }
             self.unready();
             if self.stopped.load(Ordering::Relaxed) { break; } // stop() closes the link itself, after the last messages
             *lock(&self.link.0) = None;
@@ -584,7 +584,7 @@ impl Program {
             for name in ["Configuration.json", "sizes.ors", "OpenRGB.json"] { let _ = std::fs::copy(before.join(name), folder.join(name)); }
         }
         let old = std::fs::read(&file).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or(Value::Null);
-        std::fs::write(&file, serde_json::to_vec_pretty(&allowed(old, may)).map_err(text)?).map_err(text)?;
+        crate::app::write_whole(&file, &serde_json::to_string_pretty(&allowed(old, may)).map_err(text)?).map_err(text)?;
         Ok(folder)
     }
 

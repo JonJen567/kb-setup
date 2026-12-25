@@ -258,14 +258,13 @@ const Scene = (() => {
     land('M0,.88C.20,.80 .36,.90 .54,.86S.82,.74 1,.80', 0.5);
     add('rect', { x, y: top - 20, width: w, height: h + 40, fill: 'url(#glare)' }, g);
   }
-  function laptopBase(x, w, colors) {
+  function laptopBase(x, w) {
     const near = 1 / DESK.depth, u = (px) => 500 + (px - DESK.middle) / near;
     const [a, b] = [u(x - 2), u(x + w + 2)];
     onDesk(box(a, 30, b - a, 170, 14), { fill: '#16171a' }, svg);
     onDesk(box(a, 30, b - a, 168, 14), { fill: '#3a3c44' }, svg, 4);
     onDesk(box(a + 22, 46, b - a - 44, 84, 5), { fill: '#17181c' }, svg, 4);
     onDesk(box((a + b) / 2 - 46, 138, 92, 50, 6), { fill: '#31333a' }, svg, 4);
-    return [a, b];
   }
 
   /* ---- On and beside the desk ---- */

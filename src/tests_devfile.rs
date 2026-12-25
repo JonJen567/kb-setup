@@ -239,6 +239,10 @@ fn a_file_cannot_use_up_the_memory() {
     for bad in ["output: {r:4096}", "output: {rgb:18446744073709551615}", "output: {r:5-18446744073709551615}", "output: 00*4096 00", "output: 00*99999999999"] { assert!(parse_message(bad).is_err(), "{bad}"); }
     assert!(parse_message(&format!("output: {}", "00*4096 ".repeat(100_000))).is_err());
     assert_eq!(parse_message("output: {r:4095}").unwrap().parts.len(), 1);
+    let with = |n: usize| File::from_json(&json!({ "format": 1, "name": "x", "vid": 1, "pid": 1, "colour": vec!["output: {rgb:0}"; n] }));
+    assert!(with(200).is_ok() && with(201).is_err());
+    let with = |n: usize| File::from_json(&json!({ "format": 1, "name": "x", "vid": 1, "pid": 1, "dpi": { "messages": vec!["output: {dpi}"; n], "min": 100, "max": 200 } }));
+    assert!(with(200).is_ok() && with(201).is_err());
 }
 
 #[test]
@@ -250,8 +254,15 @@ fn a_file_cannot_call_itself_checked() {
     devfile::write(&folder, &one, true).unwrap();
     devfile::write(&folder, &two, false).unwrap();
     let mut boasting = File { pid: 3, ..one.clone() }.to_json();
-    boasting["checked"] = true.into();
+    (boasting["checked"], boasting["own"]) = (true.into(), true.into());
     std::fs::write(folder.join("1234-0003.json"), boasting.to_string()).unwrap();
+    // Nor that it was made here: only the helper says so. What came from someone else stays that, also with its keys mapped.
+    let made = |folder: &std::path::Path| devfile::load(folder).0.iter().map(|f| f.own).collect::<Vec<_>>();
+    assert_eq!(made(&folder), [false, false, false]);
+    devfile::write(&folder, &File { own: true, ..two.clone() }, false).unwrap();
+    assert_eq!(made(&folder), [false, true, false]);
+    devfile::write(&folder, &devfile::load(&folder).0[1], false).unwrap();
+    assert_eq!(made(&folder), [false, true, false]);
     let said = |folder: &std::path::Path| devfile::load(folder).0.iter().map(|f| f.checked).collect::<Vec<_>>();
     assert_eq!(said(&folder), [true, false, false]);
     // Taken away and brought back it is still the checked one. Changed by hand it is not, and nor is the same file learned again.
@@ -265,6 +276,10 @@ fn a_file_cannot_call_itself_checked() {
     let words = std::fs::read_to_string(folder.join("1234-0001.json")).unwrap();
     std::fs::write(folder.join("1234-0001.json"), words.replace("One", "Two")).unwrap();
     assert_eq!(said(&folder), [false, false, false]);
+    // One that is much too large is not even read.
+    std::fs::write(folder.join("1234-0004.json"), boasting.to_string() + &" ".repeat(1_000_000)).unwrap();
+    let (files, bad) = devfile::load(&folder);
+    assert!(files.len() == 3 && bad.len() == 1 && bad[0].contains("too large"), "{bad:?}");
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

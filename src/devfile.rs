@@ -2,14 +2,14 @@
 //! so that it can be driven without a new version. They are made by the learn helper (learn.rs) or by hand, kept in
 //! the devices folder, and shared through a list on GitHub that the maker of KB.Setup signs, as updates are.
 use crate::color::Rgb;
-use crate::devices::{self, key_place};
+use crate::devices::{self, key_place, Wire};
 use crate::engine::{Device, Info};
-use crate::util::{lock, now, text, Res};
+use crate::util::{lock, text, ticks, usb_text, Res};
 use hidapi::{DeviceInfo, HidDevice};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// One byte of a message: fixed, or filled in when it is sent.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,13 +41,20 @@ pub struct File {
     pub dpi: Option<DpiSpec>,
     pub stored: bool,  // it keeps each colour in its own memory, which wears: then it only gets settled colours, never moving effects
     pub checked: bool, // from the signed list, so someone has looked at it
+    pub own: bool,     // the learn helper made it on this PC
     pub kept_as: String, // the name of its file, which its owner may have chosen
+}
+impl File {
+    /// How long the same colours last. For a HyperX keyboard never longer than what is known to work: a recording can miss how often they came.
+    pub fn resend(&self) -> u64 { crate::hyperx::known(self.vid, self.pid).map_or(self.again, |m| self.again.min(m.again)) }
 }
 
 fn hex(word: &str) -> Res<u8> { u8::from_str_radix(word, 16).map_err(|_| format!("\"{word}\" is no byte")) }
 fn number(v: &Value) -> Option<u16> { v.as_u64().map(|n| n as u16).or_else(|| v.as_str().and_then(|s| u16::from_str_radix(s.trim_start_matches("0x"), 16).ok())) }
 
 const LONGEST: usize = 4096; // bytes in a message, and lights it can have
+pub const MESSAGES: usize = 200; // for one frame, or for the DPI
+const LARGEST: u64 = 1_000_000; // bytes in a file
 
 /// "feature: 07 0a {rgb:0-3} 00*20 {sum:1}" into its parts.
 pub fn parse_message(line: &str) -> Res<Message> {
@@ -148,7 +155,10 @@ impl File {
 
     pub fn from_json(v: &Value) -> Res<File> {
         if v["format"].as_i64() != Some(1) { return Err("This device file is of a newer kind. Update KB.Setup".into()); }
-        let messages = |v: &Value| -> Res<Vec<Message>> { v.as_array().into_iter().flatten().map(|m| parse_message(m.as_str().unwrap_or(""))).collect() };
+        let messages = |v: &Value| -> Res<Vec<Message>> {
+            if v.as_array().is_some_and(|all| all.len() > MESSAGES) { return Err("The device file has too many messages".into()); }
+            v.as_array().into_iter().flatten().map(|m| parse_message(m.as_str().unwrap_or(""))).collect()
+        };
         let dpi = if v["dpi"].is_object() {
             let d = &v["dpi"];
             let (min, max, step) = (d["min"].as_i64().unwrap_or(0), d["max"].as_i64().unwrap_or(0), d["step"].as_i64().unwrap_or(50).max(1));
@@ -164,7 +174,7 @@ impl File {
             max: v["max"].as_u64().unwrap_or(255).clamp(1, 255) as u8,
             again: v["again"].as_u64().unwrap_or(AGAIN).clamp(SOONEST, AGAIN),
             keys: v["keys"].as_array().into_iter().flatten().map(|k| k.as_str().map(str::to_string)).collect(),
-            dpi, stored: v["stored"] == true, checked: false, kept_as: String::new(),
+            dpi, stored: v["stored"] == true, checked: false, own: false, kept_as: String::new(),
         };
         if file.name.is_empty() { return Err("The device file has no name".into()); }
         if file.colour.is_empty() && file.dpi.is_none() { return Err("The device file has no messages".into()); }
@@ -221,19 +231,19 @@ pub fn build(m: &Message, colours: &[[u8; 3]], dpi: i64, max: u8) -> Vec<u8> {
     out
 }
 
-pub fn send_to(hid: &HidDevice, m: &Message, bytes: &[u8]) -> Res<()> {
-    match m.kind { Kind::Feature => hid.send_feature_report(bytes).map_err(text), Kind::Output => hid.write(bytes).map(|_| ()).map_err(text) }
-}
+pub fn send_to(hid: &dyn Wire, m: &Message, bytes: &[u8]) -> Res<()> { match m.kind { Kind::Feature => hid.feature(bytes), Kind::Output => hid.write(bytes) } }
 
 // ---- The files on this PC ----
 
-static FILES: Mutex<Vec<File>> = Mutex::new(Vec::new());
+static FILES: Mutex<Option<Arc<Vec<File>>>> = Mutex::new(None);
 static WANTED_DPI: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
 fn folder() -> PathBuf { crate::app::app().root.join("devices") }
 
 fn sum(bytes: &[u8]) -> String { Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect() }
-/// The SHA-256 of each file that came from the signed list. It is not said in the file itself: whoever made that could write it there.
+/// The SHA-256 of each file that came from the signed list, and after the word "own" of each that the helper made here. It is not
+/// said in the file itself: whoever made that could write it there.
 const CHECKED: &str = "checked.txt";
+const OWN: &str = "own ";
 
 /// Reads the folder again. A file that cannot be read is left out and named.
 pub fn load(folder: &Path) -> (Vec<File>, Vec<String>) {
@@ -242,10 +252,11 @@ pub fn load(folder: &Path) -> (Vec<File>, Vec<String>) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
         if path.extension().is_none_or(|e| e != "json") { continue; }
-        let read = std::fs::read(&path).map_err(text).and_then(|b| {
+        let read = entry.metadata().map_err(text).and_then(|m| if m.len() > LARGEST { Err("The device file is too large".into()) } else { std::fs::read(&path).map_err(text) }).and_then(|b| {
             let mut f = File::from_json(&serde_json::from_slice(&b).map_err(text)?)?;
             let sum = sum(&b);
             f.checked = checked.lines().any(|l| l == sum);
+            f.own = checked.lines().any(|l| l.strip_prefix(OWN) == Some(&sum));
             Ok(f)
         });
         match read { Ok(mut f) => { f.kept_as = entry.file_name().to_string_lossy().into(); files.push(f) } Err(e) => bad.push(format!("{}: {e}", entry.file_name().to_string_lossy())) }
@@ -256,19 +267,20 @@ pub fn load(folder: &Path) -> (Vec<File>, Vec<String>) {
 pub fn reload() {
     let (files, bad) = load(&folder());
     for b in &bad { eprintln!("Device file not used: {b}"); }
-    (*lock(&FILES), *lock(&BAD)) = (files, bad);
+    (*lock(&FILES), *lock(&BAD)) = (Some(Arc::new(files)), bad);
 }
 static BAD: Mutex<Vec<String>> = Mutex::new(Vec::new()); // the files that could not be read, and why
-pub fn files() -> Vec<File> { lock(&FILES).clone() }
+pub fn files() -> Arc<Vec<File>> { lock(&FILES).clone().unwrap_or_default() }
+pub fn file_of(id: &str) -> Res<File> { files().iter().find(|f| f.id() == id).cloned().ok_or_else(|| "No such device file".into()) }
 
-/// Writes the file, and notes whether what is in it came from the signed list.
+/// Writes the file, and notes whether what is in it came from the signed list or was learned here.
 pub fn write(folder: &Path, file: &File, checked: bool) -> Res<()> {
     let words = serde_json::to_string_pretty(&file.to_json()).map_err(text)?;
     std::fs::create_dir_all(folder).map_err(text)?;
     crate::app::write_whole(&folder.join(if file.kept_as.is_empty() { file.file_name() } else { file.kept_as.clone() }), &words).map_err(text)?;
     let sum = sum(words.as_bytes());
-    let mut all: Vec<String> = std::fs::read_to_string(folder.join(CHECKED)).unwrap_or_default().lines().filter(|l| *l != sum).map(str::to_string).collect();
-    if checked { all.push(sum); }
+    let mut all: Vec<String> = std::fs::read_to_string(folder.join(CHECKED)).unwrap_or_default().lines().filter(|l| l.strip_prefix(OWN).unwrap_or(l) != sum).map(str::to_string).collect();
+    if checked { all.push(sum); } else if file.own { all.push(format!("{OWN}{sum}")); }
     if !all.is_empty() || folder.join(CHECKED).exists() { std::fs::write(folder.join(CHECKED), all.join("\n")).map_err(text)?; }
     Ok(())
 }
@@ -281,7 +293,7 @@ pub fn save_file(file: &File, checked: bool) -> Res<()> {
 /// Takes a file away. It goes to a folder beside, so that Undo can bring it back: a file someone
 /// learned with the helper cannot be downloaded again.
 pub fn remove_file(id: &str) -> Res<()> {
-    let file = files().into_iter().find(|f| f.id() == id).ok_or("No such device file")?;
+    let file = file_of(id)?;
     let away = folder().join("removed");
     std::fs::create_dir_all(&away).map_err(text)?;
     std::fs::rename(folder().join(&file.kept_as), away.join(file.file_name())).map_err(text)?;
@@ -308,7 +320,7 @@ pub fn saved() -> Value { Value::Object(lock(&WANTED_DPI).iter().map(|(id, dpi)|
 /// The connected devices that have a file, and that no driver of KB.Setup's own takes.
 pub fn present() -> Vec<File> {
     let here = devices::list();
-    files().into_iter().filter(|f| here.iter().any(|d| f.fits(d)) && !devices::own_driver(&format!("vid_{:04x}&pid_{:04x}", f.vid, f.pid))).collect()
+    files().iter().filter(|f| here.iter().any(|d| f.fits(d)) && !devices::own_driver(&usb_text(f.vid, f.pid))).cloned().collect()
 }
 
 /// The first part of the device that takes these messages. A device has several, and only one answers to them.
@@ -330,18 +342,38 @@ pub fn open_for(file: &File, test: &Message, bytes: &[u8]) -> Res<HidDevice> {
 
 // ---- Driving it ----
 
-pub struct FileDevice { file: File, hid: Option<HidDevice>, sent: Option<Vec<[u8; 3]>>, settling: Option<(Vec<[u8; 3]>, u64)>, still: bool }
+/// `heard`: whether it can be listened to, which not every part of a device allows. `lost`: when that last ended.
+pub struct FileDevice { file: File, hid: Option<Box<dyn Wire>>, heard: bool, lost: u64, sent: Option<Vec<[u8; 3]>>, settling: Option<(Vec<[u8; 3]>, u64)>, still: bool }
 impl FileDevice {
-    pub fn new(file: File) -> FileDevice { FileDevice { file, hid: None, sent: None, settling: None, still: false } }
+    pub fn new(file: File) -> FileDevice { FileDevice { file, hid: None, heard: false, lost: 0, sent: None, settling: None, still: false } }
     pub fn info(file: &File) -> Info {
-        let mut i = Info::new(&file.id(), &file.name, file.places(), if file.stored { 1000 } else { 50 }, if file.stored { 2000 } else { file.again });
+        let mut i = Info::new(&file.id(), &file.name, file.places(), if file.stored { 1000 } else { 50 }, if file.stored { 2000 } else { file.resend() });
         i.kind = Some(file.kind.clone());
         i
     }
     fn write(&mut self, colours: &[[u8; 3]]) -> Res<()> {
-        let hid = self.hid.as_ref().ok_or("Not connected")?;
+        let hid = self.hid.as_deref().ok_or("Not connected")?;
+        self.sent = None; // half a frame is none
         for m in &self.file.colour { send_to(hid, m, &build(m, colours, 0, self.file.max))?; }
         self.sent = Some(colours.to_vec());
+        Ok(())
+    }
+
+    /// With a device that has just been opened. What it keeps in its memory is still there, so `sent` stays and nothing is written again.
+    fn begin(&mut self, hid: Box<dyn Wire>) -> Res<()> {
+        // The DPI may lie in memory that wears too. A device that only listens badly must not get it again and again.
+        self.heard = ticks() > self.lost + 600_000 && hid.read(&mut [0; 256], 1).is_ok();
+        if let (Some(spec), Some(dpi)) = (&self.file.dpi, wanted_dpi(&self.file.id())) {
+            for m in &spec.messages { send_to(&*hid, m, &build(m, &[], dpi, 255))?; }
+        }
+        self.hid = Some(hid);
+        Ok(())
+    }
+
+    /// Whether the device that was opened is still the one that is there: plugged out and in again it is not, though it is in the list.
+    fn still_there(&mut self, gone: bool) -> Res<()> {
+        let hid = self.hid.as_deref().filter(|_| !gone).ok_or("Not connected")?;
+        if self.heard && hid.read(&mut [0; 256], 1).is_err() { self.lost = ticks(); return Err("Not connected".into()); }
         Ok(())
     }
 }
@@ -367,19 +399,19 @@ impl Device for FileDevice {
         let hid = if self.file.stored || self.file.colour.is_empty() {
             devices::list().iter().filter(|d| self.file.fits(d)).find_map(|d| devices::open_info(d).ok().inspect(|_| devices::take_info(d))).ok_or("Not connected")?
         } else { open_for(&self.file, &first, &build(&first, &dark, 0, self.file.max))? };
-        self.hid = Some(hid);
-        self.sent = None;
-        if let (Some(spec), Some(dpi)) = (&self.file.dpi, wanted_dpi(&self.file.id())) {
-            for m in &spec.messages { send_to(self.hid.as_ref().unwrap(), m, &build(m, &[], dpi, 255))?; }
-        }
-        Ok(())
+        self.begin(Box::new(hid))
     }
     fn send(&mut self, colors: &[Rgb]) -> Res<()> {
         if self.file.colour.is_empty() { return Ok(()); }
         let frame: Vec<[u8; 3]> = colors.iter().map(|c| c.map(|v| v as u8)).collect();
         if self.file.stored && !self.still { return Ok(()); }
-        if self.file.stored && !settled(&self.sent, &mut self.settling, &frame, now()) { return Ok(()); }
+        if self.file.stored && !settled(&self.sent, &mut self.settling, &frame, ticks()) { return Ok(()); }
         self.write(&frame)
+    }
+    /// Most devices get their colours again and again, which tells when one has gone. One with only a DPI, or that keeps its colours, does not.
+    fn check(&mut self) -> Res<()> {
+        if !self.file.stored && !self.file.colour.is_empty() { return Ok(()); }
+        self.still_there(devices::gone(|d| self.file.fits(d)))
     }
     fn close(&mut self) { self.hid = None; }
 }
@@ -418,7 +450,7 @@ pub fn unknown() -> Vec<Value> {
     let mut seen: Vec<(u16, u16)> = Vec::new();
     let mut found = Vec::new();
     let files = files();
-    for d in &here {
+    for d in here.iter() {
         let key = (d.vendor_id(), d.product_id());
         if seen.contains(&key) { continue; }
         let parts: Vec<_> = here.iter().filter(|e| (e.vendor_id(), e.product_id()) == key).collect();
@@ -426,7 +458,7 @@ pub fn unknown() -> Vec<Value> {
         let known = crate::hyperx::known(key.0, key.1);
         if known.is_none() && !parts.iter().any(|e| e.usage_page() >= 0xff00) { continue; }
         seen.push(key);
-        let usb = format!("vid_{:04x}&pid_{:04x}", key.0, key.1);
+        let usb = usb_text(key.0, key.1);
         if files.iter().any(|f| (f.vid, f.pid) == key) || known.is_none() && (devices::is_ours(None, "", &usb) || devices::seen_by_openrgb(&usb)) { continue; }
         if let Some(model) = known {
             found.push(json!({ "vid": format!("{:04x}", key.0), "pid": format!("{:04x}", key.1), "name": model.name, "maker": "HyperX", "kind": "keyboard", "known": true }));
@@ -454,7 +486,7 @@ pub fn on_usb() -> Vec<Value> {
             all.dedup();
             all.iter().map(i32::to_string).collect::<Vec<_>>().join(" ")
         };
-        let usb = format!("vid_{vid:04x}&pid_{pid:04x}");
+        let usb = usb_text(vid, pid);
         let by = if files.iter().any(|f| (f.vid, f.pid) == (vid, pid)) { "a device file" } else if let Some(how) = crate::hyperx::how(vid, pid) { how }
             else if devices::is_ours(None, "", &usb) { "KB.Setup" } else if devices::seen_by_openrgb(&usb) { "OpenRGB" } else { "nothing" };
         let version = parts[0].release_number();
@@ -489,8 +521,8 @@ pub fn read_list(file: &[u8], key: &[u8]) -> Res<Vec<Value>> {
 /// Looked at once in six hours at most, and only when something here has no driver. The page does not wait for it.
 pub fn shared() -> Vec<Value> {
     let mut s = lock(&SHARED);
-    if s.0 == 0 || now() >= s.0 + 6 * 3600 * 1000 {
-        s.0 = now();
+    if s.0 == 0 || ticks() >= s.0 + 6 * 3600 * 1000 {
+        s.0 = ticks();
         crate::util::spawn(|| {
             let Some(place) = shared_place(&crate::update::place()) else { return };
             if let Ok(list) = crate::web::download(&format!("{place}list.json"), 2_000_000).and_then(|b| read_list(&b, crate::update::KEY)) { lock(&SHARED).1 = list; }
@@ -536,6 +568,71 @@ pub fn snapshot() -> Value {
     }).collect();
     let here: Vec<String> = present().iter().map(File::id).collect();
     let files: Vec<Value> = files().iter().map(|f| json!({ "id": f.id(), "name": f.name, "kind": f.kind, "lights": f.lights(), "dpi": f.dpi.is_some(),
-        "mapped": f.keys.iter().filter(|k| k.is_some()).count(), "stored": f.stored, "checked": f.checked, "here": here.contains(&f.id()), "file": f.file_name() })).collect();
+        "mapped": f.keys.iter().filter(|k| k.is_some()).count(), "stored": f.stored, "checked": f.checked, "own": f.own, "here": here.contains(&f.id()), "file": f.file_name() })).collect();
     json!({ "unknown": unknown, "files": files, "bad": *lock(&BAD), "learn": crate::learn::status(), "folder": folder().to_string_lossy() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A stand-in for an opened device: what it was sent, and whether it is still plugged in. `mute`: Windows lets nobody read from it.
+    #[derive(Clone, Default)]
+    struct Line { got: Arc<Mutex<Vec<Vec<u8>>>>, out: Arc<AtomicBool>, mute: bool }
+    impl Wire for Line {
+        fn write(&self, bytes: &[u8]) -> Res<()> { if self.out.load(Ordering::Relaxed) { return Err("gone".into()); } lock(&self.got).push(bytes.to_vec()); Ok(()) }
+        fn feature(&self, bytes: &[u8]) -> Res<()> { self.write(bytes) }
+        fn read(&self, _: &mut [u8], _: i32) -> Res<usize> { if self.mute || self.out.load(Ordering::Relaxed) { Err("gone".into()) } else { Ok(0) } }
+    }
+    fn device(more: Value) -> FileDevice {
+        let mut v = json!({ "format": 1, "name": "x", "vid": "fffe", "pid": "fffe" });
+        for (k, x) in more.as_object().unwrap() { v[k] = x.clone(); }
+        FileDevice::new(File::from_json(&v).unwrap())
+    }
+
+    #[test]
+    fn a_mouse_with_only_a_dpi_gets_it_back_after_it_was_away() {
+        remember(&json!({ "dev-fffefffe": { "dpi": 800 } }));
+        let mut mouse = device(json!({ "dpi": { "messages": ["output: 05 {dpi:50}"], "min": 400, "max": 12000 } }));
+        let line = Line::default();
+        mouse.begin(Box::new(line.clone())).unwrap();
+        for _ in 0..3 { assert!(mouse.send(&[]).is_ok() && mouse.still_there(false).is_ok()); }
+        assert_eq!(*lock(&line.got), [[5, 16]], "once");
+        line.out.store(true, Ordering::Relaxed); // out and in again: it is in the list, but this is no longer the way to it
+        assert!(mouse.send(&[]).is_ok() && mouse.still_there(false).is_err(), "no colour tells it");
+        let again = Line::default();
+        mouse.begin(Box::new(again.clone())).unwrap();
+        assert!(*lock(&again.got) == [[5, 16]] && mouse.still_there(false).is_ok() && mouse.still_there(true).is_err());
+        assert!(mouse.check().is_err(), "nothing here has this number");
+        // Something that listens badly is not written again and again: its memory may wear.
+        again.out.store(true, Ordering::Relaxed);
+        assert!(mouse.still_there(false).is_ok());
+        // One that cannot be read from is no less there for it.
+        let mut mute = device(json!({ "dpi": { "messages": ["output: 05 {dpi:50}"], "min": 400, "max": 12000 } }));
+        mute.begin(Box::new(Line { mute: true, ..Line::default() })).unwrap();
+        assert!(mute.still_there(false).is_ok() && mute.still_there(true).is_err());
+    }
+
+    #[test]
+    fn what_a_device_keeps_is_not_written_again_after_it_was_away() {
+        let mut lamp = device(json!({ "colour": ["output: 01 {rgb:0}", "output: 02"], "stored": true }));
+        let settle = |lamp: &mut FileDevice, c: Rgb| { lamp.settling = Some((vec![c.map(|v| v as u8)], 0)); lamp.send(&[c]) };
+        let (red, blue) = ([255.0, 0.0, 0.0], [0.0, 0.0, 255.0]);
+        lamp.holds(true);
+        let line = Line::default();
+        lamp.begin(Box::new(line.clone())).unwrap();
+        settle(&mut lamp, red).unwrap();
+        assert_eq!(lock(&line.got).len(), 2);
+        let line = Line::default();
+        lamp.begin(Box::new(line.clone())).unwrap();
+        settle(&mut lamp, red).unwrap();
+        assert!(lock(&line.got).is_empty(), "it still has it");
+        // A frame that did not get through is not one it has.
+        line.out.store(true, Ordering::Relaxed);
+        assert!(settle(&mut lamp, blue).is_err());
+        line.out.store(false, Ordering::Relaxed);
+        settle(&mut lamp, red).unwrap();
+        assert_eq!(lock(&line.got).len(), 2);
+    }
 }

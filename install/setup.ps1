@@ -59,8 +59,10 @@ if ($Update) {
     $work = Join-Path $Target 'update'
     $old = Join-Path $work 'old'
     $had = @()
-    $open = @(Get-Running | Where-Object { $_.MainWindowHandle -ne 0 }).Count -gt 0
+    $ready = $false   # every old file has a copy
+    $open = $false    # its window was open
     try {
+        $open = @(Get-Running | Where-Object { $_.MainWindowHandle -ne 0 }).Count -gt 0
         Set-Location $Target
         Start-Sleep 1   # the page gets its answer first
         Stop-App
@@ -70,6 +72,7 @@ if ($Update) {
             Copy-Item "$Target\$file" "$old\$file"
             $had += $file
         }
+        $ready = $true
         Copy-App
         (Start-Process $exe '--background' -PassThru).WaitForExit()   # -Wait would wait for the service too
         $state = Invoke-RestMethod "http://127.0.0.1:$Port/api/state" -TimeoutSec 5
@@ -80,9 +83,11 @@ if ($Update) {
         $why = $_.Exception.Message
         try { Stop-App } catch { }
         foreach ($file in $files) { Remove-Item -LiteralPath "$Target\$file.new" -ErrorAction SilentlyContinue }   # half a copy
-        foreach ($file in $files) { if ($had -notcontains $file) { Remove-Item "$Target\$file" -ErrorAction SilentlyContinue } }
-        foreach ($file in $had) { Copy-Item "$old\$file" "$Target\$file" -Force -ErrorAction SilentlyContinue }
-        Set-Content "$work\error.txt" $why -Encoding UTF8
+        if ($ready) {   # before that nothing was replaced, and what is there is all there is
+            foreach ($file in $files) { if ($had -notcontains $file) { Remove-Item "$Target\$file" -ErrorAction SilentlyContinue } }
+            foreach ($file in $had) { Copy-Item "$old\$file" "$Target\$file" -Force -ErrorAction SilentlyContinue }
+        }
+        try { Set-Content "$work\error.txt" $why -Encoding UTF8 } catch { }   # a full disk must not keep it from starting again
         Start-Process $exe '--background'
     }
     if ($open) { Start-Process $exe }

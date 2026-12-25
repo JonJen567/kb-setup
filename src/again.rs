@@ -6,7 +6,7 @@ use crate::app::app;
 use crate::engine::Device;
 use crate::color::Rgb;
 use crate::search::Patience;
-use crate::util::{now, sleep, Res};
+use crate::util::{sleep, ticks, Res};
 use crate::{air, lamps, search};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -90,12 +90,16 @@ pub fn run() {
         sleep(ROUND);
         let a = app();
         for (spec, answers) in a.things().into_iter().filter(|(s, _)| s["ip"].is_string()) {
-            let id = spec["id"].as_str().unwrap_or("");
-            match step(known.entry(id.into()).or_default(), &spec, answers, now(), || search::find(spec["brand"].as_str().unwrap_or(""))) {
+            let (id, now) = (spec["id"].as_str().unwrap_or(""), ticks());
+            let known = known.entry(id.into()).or_default();
+            match step(known, &spec, answers, now, || search::find(&spec)) {
                 Act::Keep(number) => a.keep_about(id, "number", &number),
                 Act::Start(ip) => a.keep_about(id, "ip", &ip),
                 Act::LeaveAlone => a.leave_alone(id),
-                Act::Nothing => {}
+                // It was just asked and is where it was. Its own name is kept too, which its owner may have changed there.
+                Act::Nothing => if answers && known.asked == now && !known.aside {
+                    if let Some(name) = lamps::called(&spec).filter(|n| spec["called"] != **n) { a.keep_about(id, "called", &name); }
+                },
             }
         }
     }

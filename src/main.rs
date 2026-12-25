@@ -32,6 +32,8 @@ mod server;
 mod sound;
 mod spotify;
 mod state;
+mod shops;
+mod leftovers;
 mod storage;
 mod sun;
 mod stream;
