@@ -1,6 +1,6 @@
 //! The devices this app drives itself, over USB. OpenRGB takes care of all others.
 use crate::color::Rgb;
-use crate::engine::{Device, Info};
+use crate::engine::{resting, Device, Info, Keys};
 use crate::util::{lock, sleep, text, ticks, usb_text, Res};
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 use serde_json::{json, Value};
@@ -212,10 +212,23 @@ pub fn column_place(column: f64) -> f64 { 0.1 + 0.5 * (column / LAST as f64) }
 /// Logitech keyboards such as the G815: per-key colour (feature 0x8081) with software control taken
 /// through 0x8071. Everything here lives in the keyboard's RAM, not its flash. A keyboard without
 /// these features is left to OpenRGB.
-pub struct Keyboard { dev: Option<(Hidpp, u8, u8)>, columns: Vec<Vec<u8>>, info: Arc<Mutex<Info>> }
+/// `only`: the keys that stay lit in a game, by their ids.
+pub struct Keyboard { dev: Option<(Hidpp, u8, u8)>, columns: Vec<Vec<u8>>, info: Arc<Mutex<Info>>, only: Option<Vec<u8>> }
 impl Keyboard {
-    pub fn new(info: Arc<Mutex<Info>>) -> Keyboard { Keyboard { dev: None, columns: key_columns(), info } }
-    pub fn info() -> Info { Info::new("keyboard", "Logitech keyboard", (0..=LAST).map(|i| column_place(i as f64)).collect(), 80, 5000) }
+    pub fn new(info: Arc<Mutex<Info>>) -> Keyboard { Keyboard { dev: None, columns: key_columns(), info, only: None } }
+    pub fn info() -> Info { Info { keys: true, ..Info::new("keyboard", "Logitech keyboard", (0..=LAST).map(|i| column_place(i as f64)).collect(), 80, 5000) } }
+}
+/// The keys that share a colour, for each colour there is.
+pub fn alike_keys(colors: &[Rgb], columns: &[Vec<u8>], only: Option<&[u8]>) -> Vec<([u8; 3], Vec<u8>)> {
+    let mut groups: Vec<([u8; 3], Vec<u8>)> = Vec::new();
+    for (color, ids) in colors.iter().zip(columns) {
+        let (lit, rest): (Vec<u8>, Vec<u8>) = ids.iter().partition(|id| only.is_none_or(|o| o.contains(id)));
+        for (rgb, ids) in [(bytes(color), lit), (bytes(&resting(*color)), rest)] {
+            if ids.is_empty() { continue; }
+            match groups.iter_mut().find(|g| g.0 == rgb) { Some(g) => g.1.extend(ids), None => groups.push((rgb, ids)) }
+        }
+    }
+    groups
 }
 impl Device for Keyboard {
     fn connect(&mut self) -> Res<()> {
@@ -238,13 +251,8 @@ impl Device for Keyboard {
 
     fn send(&mut self, colors: &[Rgb]) -> Res<()> {
         let (dev, _, keys) = self.dev.as_ref().ok_or(NOT_HERE)?;
-        // Group keys sharing a colour: one packet sets up to 13 keys.
-        let mut groups: Vec<([u8; 3], Vec<u8>)> = Vec::new();
-        for (rgb, ids) in colors.iter().map(bytes).zip(&self.columns) {
-            match groups.iter_mut().find(|g| g.0 == rgb) { Some(g) => g.1.extend(ids), None => groups.push((rgb, ids.clone())) }
-        }
-        for (rgb, ids) in groups {
-            for part in ids.chunks(13) {
+        for (rgb, ids) in alike_keys(colors, &self.columns, self.only.as_deref()) {
+            for part in ids.chunks(13) { // one packet sets up to 13 keys
                 let mut params = [part[0]; 16];
                 params[..3].copy_from_slice(&rgb);
                 params[3..3 + part.len()].copy_from_slice(part);
@@ -253,6 +261,7 @@ impl Device for Keyboard {
         }
         dev.request(*keys, 7, &[]).map(|_| ()) // show the frame, and confirm it arrived
     }
+    fn only(&mut self, keys: Option<&Keys>) { self.only = keys.map(|k| k.iter().filter_map(|code| key_id(code)).collect()); }
 
     fn release(&mut self) -> Res<()> {
         let (dev, effects, _) = self.dev.as_ref().ok_or(NOT_HERE)?;
@@ -297,10 +306,11 @@ impl MouseLink {
 /// A Logitech mouse, by cable or through its receiver: its DPI (feature 0x2201) and, if it has one, its light (0x8070).
 /// `wanted` is the DPI chosen in the app. It is never written to the mouse's own memory, so it is set again
 /// each time the mouse connects. The DPI button on the mouse still works and wins until then.
-pub struct Mouse { link: Mutex<Option<MouseLink>>, linked: AtomicBool, pub wanted: Mutex<Option<i64>>, pub info: Arc<Mutex<Info>> }
+/// `borrowed` goes before it during a game, and is not saved.
+pub struct Mouse { link: Mutex<Option<MouseLink>>, linked: AtomicBool, pub wanted: Mutex<Option<i64>>, borrowed: Mutex<Option<i64>>, pub info: Arc<Mutex<Info>> }
 impl Mouse {
     pub fn new(wanted: Option<i64>) -> Mouse {
-        Mouse { link: Mutex::default(), linked: AtomicBool::new(false), wanted: Mutex::new(wanted), info: Arc::new(Mutex::new(Info::new("mouse", "Logitech mouse", vec![0.75], 250, 30000))) } // slower than the rest, to spare the battery
+        Mouse { link: Mutex::default(), linked: AtomicBool::new(false), wanted: Mutex::new(wanted), borrowed: Mutex::default(), info: Arc::new(Mutex::new(Info::new("mouse", "Logitech mouse", vec![0.75], 250, 30000))) } // slower than the rest, to spare the battery
     }
     /// Asked often, also while the mouse takes its time to answer something else, which keeps `link` busy.
     pub fn connected(&self) -> bool { self.linked.load(Ordering::Relaxed) }
@@ -327,7 +337,23 @@ impl Mouse {
         let answer = link.answer()?;
         if answer["dpi"] != dpi { return Err("The mouse did not accept the change".into()); }
         *lock(&self.wanted) = Some(dpi);
+        *lock(&self.borrowed) = None;
         Ok(answer)
+    }
+    pub fn borrow_dpi(&self, dpi: i64) -> Res<()> {
+        let link = lock(&self.link);
+        let link = link.as_ref().ok_or("The mouse is not connected")?;
+        link.write_dpi(allowed_dpi(&dpi.into(), link.range)?)?;
+        if link.answer()?["dpi"] != dpi { return Err("The mouse did not accept the change".into()); }
+        *lock(&self.borrowed) = Some(dpi);
+        Ok(())
+    }
+    /// One that is asleep keeps the speed of the game, so it gets the old one when it is back.
+    pub fn return_dpi(&self, before: Option<i64>) -> Res<()> {
+        let link = lock(&self.link);
+        let done = before.is_none_or(|dpi| link.as_ref().is_some_and(|l| l.write_dpi(dpi).is_ok()));
+        *lock(&self.borrowed) = if done { None } else { before };
+        Ok(())
     }
 
     /// Everything about the mouse that has answered. It can take seconds, so nothing that others wait for is locked meanwhile.
@@ -350,7 +376,7 @@ impl Mouse {
         let range = range_from(&dev.request(sensor, 1, &[0])?).ok_or("The mouse gave no DPI range")?;
         let link = MouseLink { dev, effects, power, sensor, range };
         // The DPI may have been chosen for another mouse. One that this mouse cannot have, or does not take, is no reason to do without it.
-        let wanted = lock(&self.wanted).filter(|dpi| allowed_dpi(&(*dpi).into(), range).is_ok());
+        let wanted = lock(&self.borrowed).or(*lock(&self.wanted)).filter(|dpi| allowed_dpi(&(*dpi).into(), range).is_ok());
         if let Some(Err(e)) = wanted.map(|dpi| link.write_dpi(dpi)) { if !e.starts_with(SAID_NO) { return Err(e); } }
         *lock(&self.link) = Some(link);
         self.linked.store(true, Ordering::Relaxed);
@@ -580,9 +606,10 @@ pub fn key_usage(code: &str) -> Option<u8> {
 }
 /// Where a key is on a full keyboard, as the keyboard driver above places its lights: 0.1 on the left to 0.6 on the right.
 pub fn key_place(code: &str) -> Option<f64> { key_column(code).map(column_place) }
+/// Its number in the table of Logitech's keys.
+fn key_id(code: &str) -> Option<u8> { key_usage(code).map(|usage| if usage >= 224 { usage - 120 } else { usage - 3 }) }
 pub fn key_column(code: &str) -> Option<f64> {
-    let usage = key_usage(code)?;
-    let id = if usage >= 224 { usage - 120 } else { usage - 3 };
+    let id = key_id(code)?;
     ROWS.iter().find_map(|(start, ids)| ids.iter().position(|i| *i == id).map(|at| (start + at as f64).min(LAST as f64)))
 }
 
@@ -590,6 +617,20 @@ pub fn key_column(code: &str) -> Option<f64> {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn a_logitech_keyboard_dims_the_keys_that_are_not_used() {
+        let (red, blue) = ([250.0, 0.0, 0.0], [0.0, 0.0, 250.0]);
+        let columns = [vec![1, 2], vec![3], vec![4, 5]];
+        let sorted = |only: Option<&[u8]>| { let mut g = alike_keys(&[red, blue, red], &columns, only); g.iter_mut().for_each(|g| g.1.sort()); g };
+        assert_eq!(sorted(None), [([250, 0, 0], vec![1, 2, 4, 5]), ([0, 0, 250], vec![3])]);
+        assert_eq!(sorted(Some(&[2, 3])), [([250, 0, 0], vec![2]), ([15, 0, 0], vec![1, 4, 5]), ([0, 0, 250], vec![3])]);
+        // Every key that can be chosen on the page has a light of its own there.
+        let known: Vec<u8> = key_columns().concat();
+        for code in ["KeyW", "Digit1", "Digit0", "F12", "Escape", "Tab", "CapsLock", "Enter", "Space", "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight", "AltLeft", "AltRight", "ArrowUp", "ArrowLeft", "ArrowDown", "ArrowRight"] {
+            assert!(key_id(code).is_some_and(|id| known.contains(&id)), "{code}");
+        }
+    }
 
     /// A stand-in for a Logitech mouse: it answers as one, and notes each DPI it was given.
     #[derive(Default)]
@@ -642,6 +683,31 @@ mod tests {
         body.away.store(false, Ordering::Relaxed);
         plug(&mouse, &body).unwrap();
         assert!(*lock(&body.dpis) == [1200, 1200] && mouse.dpi().unwrap()["dpi"] == 1200);
+    }
+
+    #[test]
+    fn a_dpi_for_a_game_is_given_back_also_when_the_mouse_was_away() {
+        let (mut mouse, body) = (Arc::new(Mouse::new(None)), Arc::new(Body { highest: 12000, ..Body::default() }));
+        assert!(mouse.borrow_dpi(1600).is_err());
+        plug(&mouse, &body).unwrap();
+        assert!(mouse.borrow_dpi(90000).is_err());
+        mouse.borrow_dpi(1600).unwrap();
+        mouse.close();
+        plug(&mouse, &body).unwrap();
+        assert_eq!(*lock(&body.dpis), [1600, 1600], "away in the middle of the game");
+        mouse.return_dpi(Some(800)).unwrap();
+        mouse.borrow_dpi(1600).unwrap();
+        mouse.close();
+        mouse.return_dpi(Some(800)).unwrap();
+        plug(&mouse, &body).unwrap();
+        assert_eq!(*lock(&body.dpis), [1600, 1600, 800, 1600, 800], "asleep when the game ended");
+        assert_eq!(*lock(&mouse.wanted), None, "nobody chose one");
+        // Chosen by hand in the middle of a game.
+        mouse.borrow_dpi(1600).unwrap();
+        mouse.set_dpi(&2400.into()).unwrap();
+        mouse.close();
+        plug(&mouse, &body).unwrap();
+        assert_eq!(mouse.dpi().unwrap()["dpi"], 2400);
     }
 
     #[test]

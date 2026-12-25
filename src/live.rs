@@ -7,12 +7,12 @@ use crate::state::Needs;
 use crate::util::{lock, now, sleep, spawn, stem, Res};
 use crate::{sound, win};
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT};
 use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_HOTKEY, WM_QUIT};
 
 /// The Movie effect glides: it needs about MOVIE_SECONDS to settle on a new picture, and no
@@ -54,6 +54,7 @@ pub struct Live {
     places: Mutex<(u64, Vec<Place>)>,
     follow: Mutex<String>, // the id of the screen that Screen and Movie follow, empty for the main one
     pub error: Mutex<Option<String>>,
+    pub mic_taken: AtomicBool, // another program has the key for the microphone
     pub on_key: OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
 }
 
@@ -108,7 +109,7 @@ impl Live {
             let me = self.clone();
             if needs.audio { spawn(move || me.watch_audio(turn)); } else { let mut s = lock(&self.seen); s.now.level = 0.0; s.held = 0.0; }
         }
-        if needs.keys != had.keys { self.watch_keys(needs.keys); }
+        if (needs.keys, needs.mic) != (had.keys, had.mic) { self.watch_keys(needs.keys, needs.mic); }
         if !needs.programs { lock(&self.programs).1 = None; }
         *had = needs;
     }
@@ -171,33 +172,39 @@ impl Live {
         }
     }
 
-    fn watch_keys(self: &Arc<Self>, on: bool) {
+    /// `mic`: the key for the microphone, as `mic::KEYS` calls it.
+    fn watch_keys(self: &Arc<Self>, on: bool, mic: Option<&str>) {
         let mut keys = lock(&self.keys);
         if let Some((id, thread)) = keys.take() {
             let _ = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) };
             let _ = thread.join();
         }
-        if !on { return; }
+        // Each with its name, its number in Windows, and what is held with it.
+        let (both, alone) = (MOD_CONTROL | MOD_ALT, HOT_KEY_MODIFIERS(0));
+        let mut wanted: Vec<(&'static str, u32, HOT_KEY_MODIFIERS)> = Vec::new();
+        if on { wanted.extend([("toggle", 0x23, both), ("brighter", 0x21, both), ("dimmer", 0x22, both), ("scene", 0x24, both)]); } // End, Page Up, Page Down, Home
+        if let Some((_, key, held)) = crate::mic::KEYS.iter().find(|k| Some(k.0) == mic) { wanted.push(("mic", *key, MOD_NOREPEAT | if *held { both } else { alone })); }
+        *lock(&self.error) = None;
+        self.mic_taken.store(false, Ordering::Relaxed);
+        if wanted.is_empty() { return; }
         let me = self.clone();
         let (tell, told) = std::sync::mpsc::channel();
         let thread = spawn(move || unsafe {
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // gives this thread a message queue
             let _ = tell.send(GetCurrentThreadId());
-            let names = ["toggle", "brighter", "dimmer", "scene"];
-            *lock(&me.error) = None;
-            for (i, key) in [0x23, 0x21, 0x22, 0x24].into_iter().enumerate() { // End, Page Up, Page Down, Home
-                if RegisterHotKey(None, i as i32, MOD_CONTROL | MOD_ALT, key).is_err() {
-                    *lock(&me.error) = Some(format!("Another program already uses the shortcut for \"{}\"", names[i]));
-                }
+            for (i, (name, key, held)) in wanted.iter().enumerate() {
+                if RegisterHotKey(None, i as i32, *held, *key).is_ok() { continue; }
+                if *name == "mic" { me.mic_taken.store(true, Ordering::Relaxed); } else { *lock(&me.error) = Some(format!("Another program already uses the shortcut for \"{name}\"")); }
             }
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 if msg.message != WM_HOTKEY { continue; }
                 // On a thread of its own: a key can lead to this one being stopped.
-                let (me, name) = (me.clone(), names[msg.wParam.0 % 4]);
+                let Some((name, ..)) = wanted.get(msg.wParam.0).copied() else { continue };
+                let me = me.clone();
                 spawn(move || if let Some(act) = me.on_key.get() { act(name) });
             }
-            for i in 0..4 { let _ = UnregisterHotKey(None, i); }
+            for i in 0..wanted.len() { let _ = UnregisterHotKey(None, i as i32); }
         });
         if let Ok(id) = told.recv() { *keys = Some((id, thread)); }
     }

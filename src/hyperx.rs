@@ -7,7 +7,7 @@
 use crate::color::{round, Rgb};
 use crate::devfile::{self, build, id_of, send_to, Kind, Message, Part};
 use crate::devices::{self, column_place, key_column, LAST};
-use crate::engine::{Device, Engine, Info};
+use crate::engine::{resting, Device, Engine, Info, Keys};
 use crate::util::{lock, sleep, usb_text, Res};
 use hidapi::{DeviceInfo, HidDevice};
 use std::ops::RangeInclusive;
@@ -103,12 +103,17 @@ impl Model {
     }
 
     /// The places that get a colour of their own, and the messages that bring them. Lights in the same column share theirs.
-    pub fn plan(&self) -> (Vec<f64>, Vec<Message>) {
+    pub fn plan(&self) -> (Vec<f64>, Vec<Message>) { self.plan_with(None) }
+    /// `only`: the keys that stay lit. The others take their colour from a second set, behind the first.
+    pub fn plan_with(&self, only: Option<&[String]>) -> (Vec<f64>, Vec<Message>) {
         let columns = self.columns();
         let mut used: Vec<usize> = columns.iter().copied().flatten().collect();
         used.sort_unstable();
         used.dedup();
-        let lights: Vec<Option<usize>> = columns.iter().map(|c| c.and_then(|c| used.iter().position(|u| *u == c))).collect();
+        let lights: Vec<Option<usize>> = columns.iter().zip(self.words()).map(|(c, word)| {
+            let at = c.and_then(|c| used.iter().position(|u| *u == c))?;
+            Some(if only.is_none_or(|o| o.iter().any(|key| key == word)) { at } else { at + used.len() })
+        }).collect();
         (used.iter().map(|c| column_place(*c as f64)).collect(), self.messages(&lights))
     }
 
@@ -165,6 +170,7 @@ impl Model {
     pub fn info(&self, id: &str) -> Info {
         let mut info = Info::new(id, self.name, self.plan().0, if self.pause() > 0 { 60 } else { 50 }, self.again);
         info.kind = Some("keyboard".into());
+        info.keys = self.words().any(|w| w == "KeyW");
         info
     }
 }
@@ -232,9 +238,9 @@ pub fn how(vid: u16, pid: u16) -> Option<&'static str> {
     if lock(&MINE).contains(&id_of(vid, pid)) { Some("KB.Setup") } else if lock(&REFUSED).contains(&(vid, pid)) { Some("nothing (it refused)") } else { None }
 }
 
-pub struct Keyboard { model: &'static Model, usb: (u16, u16), messages: Vec<Message>, hid: Option<HidDevice>, refused: u8, worked: bool, rival: bool }
+pub struct Keyboard { model: &'static Model, usb: (u16, u16), messages: Vec<Message>, hid: Option<HidDevice>, refused: u8, worked: bool, rival: bool, some: bool } // some: only some keys are lit
 impl Keyboard {
-    pub fn new(model: &'static Model, usb: (u16, u16)) -> Keyboard { Keyboard { model, usb, messages: model.plan().1, hid: None, refused: 0, worked: false, rival: false } }
+    pub fn new(model: &'static Model, usb: (u16, u16)) -> Keyboard { Keyboard { model, usb, messages: model.plan().1, hid: None, refused: 0, worked: false, rival: false, some: false } }
 
     /// One that has worked is never given up: it may only be busy, or waking up.
     fn no(&mut self, why: String) -> String {
@@ -262,7 +268,8 @@ impl Device for Keyboard {
 
     fn send(&mut self, colors: &[Rgb]) -> Res<()> {
         let hid = self.hid.as_ref().ok_or("Not connected")?;
-        let colours: Vec<[u8; 3]> = colors.iter().map(|c| c.map(|v| v as u8)).collect();
+        let mut colours: Vec<[u8; 3]> = colors.iter().map(|c| c.map(|v| v as u8)).collect();
+        if self.some { colours.extend(colors.iter().map(|c| resting(*c).map(|v| v as u8))); }
         for (n, m) in self.messages.iter().enumerate() {
             if n > 0 && self.model.pause() > 0 { sleep(self.model.pause()); }
             if let Err(e) = send_to(hid, m, &build(m, &colours, 0, 255)) { return Err(self.no(e)); }
@@ -270,6 +277,8 @@ impl Device for Keyboard {
         (self.refused, self.worked) = (0, true);
         Ok(())
     }
+
+    fn only(&mut self, keys: Option<&Keys>) { (self.some, self.messages) = (keys.is_some(), self.model.plan_with(keys.map(|k| k.as_slice())).1); }
 
     /// It takes every colour, but HyperX's own program may paint over them right after.
     fn check(&mut self) -> Res<()> {

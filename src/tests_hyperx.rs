@@ -37,6 +37,22 @@ fn every_light_has_a_place() {
 }
 
 #[test]
+fn only_the_keys_in_use_are_lit() {
+    let used = ["KeyW", "Space"].map(str::to_string);
+    for m in MODELS {
+        let (places, all) = m.plan();
+        assert_eq!(m.info("dev-1").keys, m.words().any(|w| w == "KeyW"));
+        // Lit ones are white, and the others black.
+        let shown = |messages: &[crate::devfile::Message]| -> Vec<Vec<u8>> { messages.iter().map(|m| build(m, &[vec![[255; 3]; places.len()], vec![[0; 3]; places.len()]].concat(), 0, 255)).collect() };
+        let some = m.plan_with(Some(&used)).1;
+        assert_eq!(shown(&m.plan_with(Some(&m.words().map(str::to_string).collect::<Vec<_>>())).1), shown(&all), "{}", m.name);
+        let lit = |messages: &[crate::devfile::Message]| shown(messages).concat().iter().filter(|b| **b == 255).count();
+        let keys = m.words().filter(|w| used.iter().any(|u| u == w)).count();
+        assert_eq!(lit(&some) - lit(&m.plan_with(Some(&[])).1), 3 * keys, "{}", m.name);
+    }
+}
+
+#[test]
 fn what_each_model_is_sent() {
     // One that begins, then 16 lights in each.
     let sent = numbered("HyperX Alloy Origins");

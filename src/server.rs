@@ -208,6 +208,7 @@ fn act(path: &str, body: &Value) -> Option<Res<Option<Value>>> {
         "/api/spotify/forget" => { a.media.spotify.forget(); Ok(None) }
         "/api/youtube" => a.media.youtube.report(body).map(|()| Some(json!({}))),
         "/api/sound" => done(a.media.sound.set(body)),
+        "/api/mic" => done(a.mic.press()),
         "/api/fan" => done(a.fan.set(body)),
         "/api/storage/look" => a.storage.look().map(|()| Some(a.storage.read())),
         "/api/storage/bin" => a.storage.bin(&body["ids"]).map(|()| Some(a.storage.read())),
@@ -317,6 +318,7 @@ pub fn on_key(name: &str) {
     let state = a.engine.state();
     match name {
         "toggle" => set_power(state["power"] != true),
+        "mic" => { let _ = a.mic.press(); } // the Sound page says what went wrong
         "brighter" | "dimmer" => {
             let step = if name == "brighter" { 10 } else { -10 };
             let _ = a.engine.set(true, |s| { let mut s = s.clone(); s["brightness"] = (s["brightness"].as_i64().unwrap_or(80) + step).clamp(1, 100).into(); Ok(s) });

@@ -11,6 +11,7 @@ use crate::hue::{self, Hue};
 use crate::lamps;
 use crate::live::Live;
 use crate::media::{Media, YouTube};
+use crate::mic::Mic;
 use crate::openrgb::{self, OpenRgb, Program};
 use crate::sound::Sound;
 use crate::spotify::Spotify;
@@ -43,6 +44,7 @@ pub struct App {
     pub place: Mutex<Value>, // the town whose sunrise and sunset the schedule can follow
     pub rgb_program: Program,
     pub media: Media,
+    pub mic: Mic,
     pub games: Arc<Games>,
     pub updates: Updates,
     pub storage: Storage,
@@ -108,6 +110,7 @@ pub fn save_now() {
     config["view"] = lock(&a.view).clone();
     config["screen"] = a.live.followed().into();
     config["place"] = lock(&a.place).clone();
+    config["mic"] = a.mic.saved();
     config["openrgb"] = a.rgb_program.saved();
     a.openrgb.saved(&mut config["openrgb"]);
     let spotify = a.media.spotify.saved();
@@ -320,6 +323,12 @@ impl Room for Here {
     fn save(&self) { save(); }
     fn heard(&self) -> Res<Vec<(String, f64, f64)>> { app().media.heard() }
     fn set_volume(&self, program: &str, level: f64) -> Res<()> { app().media.set(program, level) }
+    fn dpi(&self) -> Res<i64> {
+        let now = app().mouse.dpi().or_else(|e| crate::devfile::dpi().map_err(|_| e))?;
+        Ok(now["dpi"].as_i64().ok_or("Choose a DPI on the Mouse page once. This mouse does not say which one it has, so there would be no way back")?)
+    }
+    fn borrow_dpi(&self, dpi: i64) -> Res<()> { if app().mouse.connected() { app().mouse.borrow_dpi(dpi) } else { crate::devfile::borrow_dpi(dpi) } }
+    fn return_dpi(&self, before: Option<i64>) -> Res<()> { app().mouse.return_dpi(before).and(crate::devfile::return_dpi(before)) }
 }
 
 impl App {
@@ -332,6 +341,9 @@ impl App {
         let mut needs = self.engine.with_state(|s| state::live_needs(s, &ids));
         if dark { (needs.screen, needs.quick, needs.audio) = (false, false, false); }
         needs.programs = self.games.watching();
+        self.engine.light_only(self.games.keys());
+        self.mic.watch(needs.mic.is_some());
+        if self.mic.pretends() { needs.mic = None; } // the key belongs to the KB.Setup in use
         self.live.need(needs);
         needs
     }
@@ -403,6 +415,7 @@ impl App {
             "screens": self.live.screens(),
             "sun": crate::sun::snapshot(&lock(&self.place)),
             "fan": self.fan.snapshot(),
+            "mic": self.mic.snapshot(self.live.mic_taken.load(Ordering::Relaxed)),
             "games": self.games.snapshot(),
             "spotify": self.media.spotify.snapshot(),
             "youtube": { "connected": self.media.youtube.connected() },
@@ -495,7 +508,7 @@ pub fn serve(root: PathBuf, port: u16, with_devices: bool) -> Res<()> {
     let listener = server::listen(port)?; // also keeps a second copy from starting
     let mut config = load(&root)?;
     if !config["state"].is_object() { config["state"] = json!({}); } // changed by hand, or damaged
-    if !with_devices { config["state"]["keys"] = false.into(); }
+    if !with_devices { (config["state"]["keys"], config["state"]["mic"]) = (false.into(), "".into()); }
     let live = Arc::new(Live::default());
     live.remember(config["screen"].as_str().unwrap_or(""));
     let _ = live.on_key.set(Box::new(server::on_key));
@@ -525,6 +538,7 @@ pub fn serve(root: PathBuf, port: u16, with_devices: bool) -> Res<()> {
             adding.add(info, device);
         }), Box::new(move |id| dropping.remove(id)), openrgb::PORT),
         media: Media { sound: Sound::default(), spotify: Arc::new(spotify), youtube: YouTube::new() },
+        mic: Mic::new(&config["mic"], !with_devices),
         games: Games::new(&config["games"], Box::new(Here)),
         updates: Updates::default(),
         storage: Storage::new(&config["storage"]),

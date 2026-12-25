@@ -68,6 +68,8 @@ function banner(text) { $('banner').textContent = text; $('banner').hidden = !te
 /* ---- State ---- */
 
 const ownOf = (ref) => { const [kind, id] = ref.split('/'); return data.state[kind][id] || {}; };
+// Red while the microphone is muted, as the service shows it.
+const signs = (ref) => data.mic?.muted && !!data.state.mic && ref.startsWith('devices/') && ['all', ref.slice(8)].includes(data.state.micLight);
 const hasOwn = (own) => Object.keys(OWN).some((k) => own[k]);
 const usedLamps = () => data.hue.lights.filter((l) => data.state.hue[l.id]?.included);
 // Every light the app controls, as { ref, name }.
@@ -386,6 +388,7 @@ function editGroup(g) {
 // Cards for things that are not here stay away, and with them the pages that have no others.
 const units = () => data.air || [];
 const mouseHere = () => data.mouse.connected || data.devices.some((d) => d.id === 'mouse');
+const litKeys = () => data.devices.some((d) => d.keys); // a keyboard of which it is known where each key is
 const nothingYet = () => !data.devices.length && !data.hue.paired && !units().length && !data.fan.ip && !data.home.connected;
 
 // What the picture shows: what was found, unless its owner decided otherwise.
@@ -476,6 +479,7 @@ function render() {
   mark();
   renderGames();
   renderPlayers();
+  renderMic(state);
   renderSetup();
   if (data.unsaved) banner('Your last changes are not saved yet: another program holds config.json, or the disk is full. KB.Setup keeps trying.');
   else if ($('banner').textContent.startsWith('Your last changes')) banner('');
@@ -1132,6 +1136,27 @@ function renderPlayers() {
   $('youtubeSteps').hidden = y.connected;
 }
 
+const MIC_KEYS = [['', 'Off'], ['Pause', 'Pause'], ['ScrollLock', 'Scroll Lock'], ['CtrlAltM', 'Ctrl Alt M']];
+let micLights = '';
+let micBusy = false;
+function renderMic(state) {
+  const { here, muted, error } = data.mic;
+  const on = !!state.mic;
+  $('micNow').textContent = !on ? 'Choose a key to begin' : here === null ? (error ? 'Not known' : 'Looking…') : !here ? 'No microphone is connected' : muted ? 'Muted' : 'On';
+  $('micTurn').hidden = !on || !here;
+  $('micTurn').textContent = muted ? 'Unmute' : 'Mute';
+  $('micTurn').disabled = micBusy;
+  $('micKey').value = state.mic;
+  $('micSign').hidden = !on || !data.devices.length;
+  $('micHue').hidden = !data.hue.paired;
+  const lights = [['all', 'All lights'], ...data.devices.map((d) => [d.id, d.name]), ['none', 'No light']];
+  if (!lights.some(([id]) => id === state.micLight)) lights.push([state.micLight, 'A light that is not here now']);
+  const shape = JSON.stringify(lights);
+  if (shape !== micLights) { micLights = shape; $('micLight').replaceChildren(...options(lights)); }
+  $('micLight').value = state.micLight;
+  say('micError', on ? error : '');
+}
+
 // Asks only while the volumes are shown; the service then also stops reading volumes.
 async function pollSound() {
   if (stopped) return;
@@ -1202,11 +1227,27 @@ async function pollMouse() {
 
 const MODE_NAMES = { multiplayer: 'Multiplayer', story: 'Story' };
 const MODE_NOTES = { multiplayer: 'For games against or with other people.', story: 'For games you play on your own.' };
+const SPEEDS = [400, 600, 800, 1000, 1200, 1600, 2000, 2400, 3200, 4000];
 const VOLUMES = [['keep', 'Leave as it is'], [0, 'Silent'], ...[10, 20, 30, 40, 50, 60, 70, 80, 90].map((v) => [v, `At most ${v}%`])];
 let library = null;   // the games on this PC and the programs that are open
+const NEAR_WASD = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Tab', 'KeyQ', 'KeyW', 'KeyE', 'KeyR', 'KeyA', 'KeyS', 'KeyD', 'KeyF', 'ShiftLeft', 'KeyC', 'ControlLeft', 'Space'];
+const KEY_SETS = [['all', 'All keys', []], ['wasd', 'W A S D', ['KeyW', 'KeyA', 'KeyS', 'KeyD']], ['near', 'Around W A S D', NEAR_WASD],
+  ['arrows', 'Arrow keys', ['ArrowUp', 'ArrowLeft', 'ArrowDown', 'ArrowRight']]];
+// The small keyboard: the first column and the width of a key where it does not follow the one before, by row.
+const letters = (keys) => [...keys].map((k) => `Key${k}`);
+const KEY_ROWS = [
+  Array.from({ length: 12 }, (_, n) => `F${n + 1}`), ['Escape', ...[...'1234567890'].map((n) => `Digit${n}`)], ['Tab', ...letters('QWERTYUIOP')], ['CapsLock', ...letters('ASDFGHJKL'), 'Enter'],
+  ['ShiftLeft', ...letters('ZXCVBNM'), 'ShiftRight', 'ArrowUp'], ['ControlLeft', 'AltLeft', 'Space', 'AltRight', 'ControlRight', 'ArrowLeft', 'ArrowDown', 'ArrowRight']];
+const KEY_WIDTHS = { Enter: 2, ShiftRight: 2, Space: 5 };
+const KEY_NAMES = { Escape: ['Esc', 'Escape'], Tab: ['\u21B9', 'Tab'], CapsLock: ['\u21EA', 'Caps Lock'], Enter: ['\u21B5', 'Enter'], ShiftLeft: ['\u21E7', 'Left Shift'], ShiftRight: ['\u21E7', 'Right Shift'],
+  ControlLeft: ['Ctrl', 'Left Ctrl'], ControlRight: ['Ctrl', 'Right Ctrl'], AltLeft: ['Alt', 'Left Alt'], AltRight: ['Alt', 'Right Alt'], Space: ['Space', 'Space'],
+  ArrowUp: ['\u2191', 'Up'], ArrowLeft: ['\u2190', 'Left'], ArrowDown: ['\u2193', 'Down'], ArrowRight: ['\u2192', 'Right'] };
+const chosenKeys = {}; // by mode: whether its own keys are being chosen, also when they are the same as a set
+let keyLetters = null; // what the letters are called on this keyboard, as its language has them in other places
+navigator.keyboard?.getLayoutMap?.().then((map) => { keyLetters = map; gamesShape = ''; }).catch(() => {});
 let gamesShape = '';
 let gameBusy = false; // a mode is being switched on or off from here
-const closeNext = {}; // by mode: the programs to close as ticked here, until the answer to the last tick is in
+const ticksNext = {}; // by mode and kind: the programs to close and the keys as ticked here, until the answer to the last tick is in
 
 const options = (list) => list.map(([value, textContent]) => el('option', { value, textContent }));
 
@@ -1223,9 +1264,57 @@ async function switchMode(path, body) {
   render();
 }
 
+// Ticks one of a list in a mode. Several fast ones follow each other.
+async function tick(mode, kind, id, on) {
+  const at = `${mode}-${kind}`;
+  const others = (ticksNext[at] || data.games.modes[mode][kind]).filter((one) => one !== id);
+  const list = ticksNext[at] = on ? [...others, id] : others;
+  await sendGames('/api/games', { mode, [kind]: list });
+  if (ticksNext[at] === list) delete ticksNext[at];
+}
+
+// The keys that stay lit in a mode: a set, or each chosen on a small keyboard.
+function keyRow(mode, keys) {
+  const id = `${mode}-keys`;
+  const set = KEY_SETS.find(([, , list]) => list.length === keys.length && list.every((k) => keys.includes(k)));
+  const own = chosenKeys[mode] || !set;
+  const select = el('select', { id, className: 'text', onchange: () => {
+    chosenKeys[mode] = select.value === 'own';
+    const list = KEY_SETS.find(([name]) => name === select.value)?.[2] || (keys.length ? keys : KEY_SETS[1][2]);
+    gamesShape = '';
+    sendGames('/api/games', { mode, keys: list });
+  } }, ...options([...KEY_SETS, ['own', 'My own choice']]));
+  select.value = own ? 'own' : set[0];
+  const row = el('div', { className: 'row' }, el('label', { className: 'name', htmlFor: id }, 'Keys that stay lit', el('small', {}, 'The others are dimmed')), select);
+  if (!own) return [row];
+  const all = KEY_ROWS.flatMap((codes, n) => codes.map((code, i) => {
+    const [sign, name] = KEY_NAMES[code] || Array(2).fill((keyLetters?.get(code) || code.replace(/^(Key|Digit)/, '')).toUpperCase());
+    const button = el('button', { type: 'button', id: `${id}-${code}`, textContent: sign, title: name, tabIndex: n + i ? -1 : 0, aria: { pressed: keys.includes(code), label: name }, onclick: () => {
+      const on = button.getAttribute('aria-pressed') !== 'true';
+      button.setAttribute('aria-pressed', on);
+      tick(mode, 'keys', code, on);
+    } });
+    const before = codes.slice(0, i).reduce((sum, c) => sum + (KEY_WIDTHS[c] || 1), 0);
+    button.style.gridArea = `${n + 1} / ${before + 1} / auto / span ${KEY_WIDTHS[code] || 1}`;
+    return button;
+  }));
+  // One stop for the Tab key. The arrows go from key to key.
+  const board = el('div', { className: 'keys', role: 'group', aria: { label: `Keys that stay lit in ${MODE_NAMES[mode]} mode` }, onkeydown: (e) => {
+    const [x, y] = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key] || [];
+    if (x === undefined || !all.includes(e.target)) return;
+    e.preventDefault();
+    const from = e.target.getBoundingClientRect();
+    const [cx, cy] = [from.x + from.width / 2, from.y + from.height / 2];
+    const far = (b) => { const r = b.getBoundingClientRect(); const [dx, dy] = [r.x + r.width / 2 - cx, r.y + r.height / 2 - cy]; const ahead = dx * x + dy * y; return ahead < 4 || (x && Math.abs(dy) > 4) ? Infinity : ahead + 2 * Math.abs(x ? dy : dx) / 9; };
+    const next = all.reduce((best, b) => (far(b) < far(best) ? b : best));
+    if (far(next) < Infinity) next.focus();
+  }, onfocusin: (e) => all.forEach((b) => { b.tabIndex = b === e.target ? 0 : -1; }) }, ...all);
+  return [row, board];
+}
+
 // One mode: what happens to the lights, volumes and other programs.
 function buildMode(mode) {
-  const want = { ...data.games.modes[mode], ...(closeNext[mode] && { close: closeNext[mode] }) };
+  const want = { ...data.games.modes[mode], ...(ticksNext[`${mode}-close`] && { close: ticksNext[`${mode}-close`] }), ...(ticksNext[`${mode}-keys`] && { keys: ticksNext[`${mode}-keys`] }) };
   const row = (key, label, choices, hint) => {
     const id = `${mode}-${key}`;
     const select = el('select', { id, className: 'text', onchange: () => {
@@ -1237,23 +1326,21 @@ function buildMode(mode) {
   };
   const lights = [['keep', 'Leave as they are'], ['off', 'Turn off'], ...allScenes().map((s) => [s.id, s.name])];
   if (!lights.some(([id]) => id === want.light)) lights.push([want.light, 'Deleted scene']);
+  const speeds = [...new Set([...SPEEDS.filter((dpi) => dpi <= (mouse?.max ?? Infinity)), ...(want.dpi === 'keep' ? [] : [want.dpi])])].sort((a, b) => a - b);
   const open = library?.apps || [];
   const programs = [...open, ...want.close.filter((id) => !open.some((a) => a.id === id)).map((id) => ({ id, name: id }))];
   const size = (mb) => (mb >= 1000 ? `${+(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
   const closing = el('div', { className: 'closing', role: 'group', aria: { label: `Programs to close in ${MODE_NAMES[mode]} mode` } }, ...programs.map((a) => {
-    const tick = el('input', { type: 'checkbox', id: `${mode}-close-${a.id}`, checked: want.close.includes(a.id), onchange: async () => {
-      const others = (closeNext[mode] || data.games.modes[mode].close).filter((id) => id !== a.id);
-      const close = closeNext[mode] = tick.checked ? [...others, a.id] : others;
-      await sendGames('/api/games', { mode, close });
-      if (closeNext[mode] === close) delete closeNext[mode];
-    } });
-    return el('label', {}, tick, el('span', {}, a.name, ...(a.mb ? [' ', el('small', {}, size(a.mb))] : [])));
+    const box = el('input', { type: 'checkbox', id: `${mode}-close-${a.id}`, checked: want.close.includes(a.id), onchange: () => tick(mode, 'close', a.id, box.checked) });
+    return el('label', {}, box, el('span', {}, a.name, ...(a.mb ? [' ', el('small', {}, size(a.mb))] : [])));
   }));
   $(`mode-${mode}`).replaceChildren(
     el('div', { className: 'head' }, el('h2', {}, MODE_NAMES[mode]), el('button', { type: 'button', className: 'small', textContent: 'Turn on now', data: { start: mode },
       aria: { label: `Turn on ${MODE_NAMES[mode]} mode now` }, onclick: () => switchMode('/api/games/start', { mode }) })),
     el('p', { className: 'note' }, MODE_NOTES[mode]),
-    el('div', { className: 'list' }, ...(allLights().length ? [row('light', 'Lights', lights)] : []), row('media', 'Music and browsers', VOLUMES, 'Spotify, Apple Music, YouTube and others'), row('voice', 'Calls', VOLUMES, 'Discord, Teams, TeamSpeak and others')),
+    el('div', { className: 'list' }, ...(allLights().length ? [row('light', 'Lights', lights)] : []), row('media', 'Music and browsers', VOLUMES, 'Spotify, Apple Music, YouTube and others'), row('voice', 'Calls', VOLUMES, 'Discord, Teams, TeamSpeak and others'),
+      ...(mouseHere() ? [row('dpi', 'Mouse', [['keep', 'Leave as it is'], ...speeds.map((dpi) => [dpi, `${dpi} DPI`])], 'How fast it moves')] : []),
+      ...(litKeys() ? keyRow(mode, want.keys) : [])),
     el('h3', {}, 'Close these programs when a game starts'),
     closing,
     el('p', { className: 'note' }, programs.length ? 'A program that is playing sound stays open. If a video is playing in a browser, only its window stays. Nothing is opened again afterwards.' : 'Open the programs you want closed, then come back here to pick them.'),
@@ -1293,10 +1380,12 @@ function renderGames() {
   $('gameStop').hidden = !active;
   $('gameStop').disabled = working;
   $('gameAuto').checked = auto;
-  const now = JSON.stringify([modes, data.state.scenes.map((s) => [s.id, s.name]), library?.apps, allLights().length > 0]);
+  const now = JSON.stringify([modes, data.state.scenes.map((s) => [s.id, s.name]), library?.apps, allLights().length > 0, mouseHere(), mouse?.max, litKeys()]);
   if (now !== gamesShape) {
     gamesShape = now;
+    const at = document.activeElement?.id;
     Object.keys(MODE_NAMES).forEach(buildMode);
+    if (at && document.activeElement?.id !== at) $(at)?.focus({ preventScroll: true }); // the one in use was built again
   }
   document.querySelectorAll('[data-start]').forEach((b) => { b.disabled = working; b.hidden = active?.mode === b.dataset.start; });
 }
@@ -1336,7 +1425,7 @@ function paintList(at, lit, calm) {
     const few = spots.length > 5 ? [0, 1, 2, 3, 4].map((n) => spots[Math.round(n * (spots.length - 1) / 4)]) : spots;
     const white = kind === 'hue' && data.hue.lights.find((l) => l.id === id)?.color === false;   // only its strength follows
     const seen = (rgb) => (white ? Color.scale([255, 214, 170], Math.max(...rgb) / 255) : rgb);
-    const colors = few.map((spot) => `rgb(${seen(at(own, spot, kind === 'hue' ? calm : live)).join()})`);
+    const colors = few.map((spot) => `rgb(${seen(at(own, spot, kind === 'hue' ? calm : live, ref)).join()})`);
     const shown = colors.length ? `linear-gradient(to right, ${[...colors, colors.at(-1)].join()})` : 'linear-gradient(#0008, #0008)';
     if (dot.dataset.shown === shown) continue;
     dot.dataset.shown = shown;
@@ -1379,9 +1468,9 @@ function paint(now) {
   const { state, devices } = data;
   const t = Date.now() / 1000;
   const calm = { ...live, level: live.calm };   // Hue lamps are too slow for single beats
-  const at = (own, spot, seen = live) => {
+  const at = (own, spot, seen = live, ref = '') => {
     const look = Color.look(state, own);
-    return Color.scale(Color.colorOnMap(look, spot, state.flow, t, seen), 0.5 + (0.5 * look.brightness) / 100);
+    return Color.scale(signs(ref) ? [255, 0, 0] : Color.colorOnMap(look, spot, state.flow, t, seen), 0.5 + (0.5 * look.brightness) / 100);
   };
   const lit = (own) => state.power && !data.away && own.on !== false;
   const [picture, map] = [drawn('picture'), drawn('map')];
@@ -1390,7 +1479,7 @@ function paint(now) {
     const onWall = [];   // lamps of any brand
     for (const d of devices) {
       const own = state.devices[d.id] || {};
-      const colors = lit(own) && d.status === 'connected' ? spotsOf(`devices/${d.id}`).map((spot) => at(own, spot)) : null;
+      const colors = lit(own) && d.status === 'connected' ? spotsOf(`devices/${d.id}`).map((spot) => at(own, spot, live, `devices/${d.id}`)) : null;
       if (d.kind === 'lamp') onWall.push(colors && colors[0]); else shown[partOf(d)] ??= colors;
     }
     const used = usedLamps();
@@ -1593,6 +1682,8 @@ $('groupForm').onsubmit = (e) => {
 document.querySelectorAll('[data-tab]').forEach((b) => {
   b.onclick = () => { const before = tab; tab = b.dataset.tab; history.replaceState(null, '', tab === 'lights' ? '#' : `#${tab}`); if (data) { storeAsk = ''; render(); arrive(tab, before); seeLibrary(); seeStorage(); } scrollTo(0, 0); };
 });
+// The program was asked to open on a page while its window was open already.
+addEventListener('hashchange', () => document.querySelector(`[data-tab="${CSS.escape(location.hash.slice(1) || 'lights')}"]`)?.click());
 document.querySelectorAll('[data-goto]').forEach((b) => { b.onclick = () => document.querySelector(`[data-tab=${b.dataset.goto}]`).click(); });
 // The arrow keys walk through the pages, as in any list of tabs.
 // Keys 1 to 9 open the pages in the menu, in their order. Ctrl+F finds a card or a setting by its name.
@@ -1670,6 +1761,16 @@ $('spotifyForm').onsubmit = async (e) => {
   try { data = await api('/api/spotify/connect', { clientId: $('spotifyId').value }); render(); } catch (err) { say('spotifyError', err); }
 };
 $('spotifyForget').onclick = async () => { try { data = await api('/api/spotify/forget', {}); render(); } catch (err) { say('spotifyError', err); } };
+$('micKey').append(...options(MIC_KEYS));
+$('micKey').onchange = (e) => change({ mic: e.target.value });
+$('micLight').onchange = (e) => change({ micLight: e.target.value });
+$('micTurn').onclick = async () => {
+  micBusy = true;
+  render();
+  try { data = await api('/api/mic', {}); } catch (e) { data.mic.error = e.message; }
+  micBusy = false;
+  render();
+};
 $('gameAuto').onchange = (e) => sendGames('/api/games', { auto: e.target.checked });
 $('gameStop').onclick = () => switchMode('/api/games/stop', {});
 $('gameFind').oninput = buildLibrary;

@@ -258,6 +258,10 @@ label.name { cursor: pointer; }
 .days label:hover span, .closing label:hover span, .chips label:hover span { background: var(--fill-2); }
 .days input:checked + span, .closing input:checked + span, .chips input:checked + span { background: var(--ink); color: var(--dark); font-weight: 600; }
 .days input:focus-visible + span, .closing input:focus-visible + span, .chips input:focus-visible + span { outline: 3px solid var(--accent); outline-offset: 2px; }
+/* A small keyboard, to choose the keys that stay lit */
+.keys { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 4px; margin: 12px 20px 4px; }
+.keys button { min-width: 0; min-height: 34px; padding: 0; border-radius: calc(8px * var(--k)); font-size: 13px; font-weight: 500; }
+.keys button[aria-pressed=true] { background: var(--ink); color: var(--dark); font-weight: 600; }
 .closing small { color: var(--soft); font-weight: 400; font-size: 13px; }
 .closing span small { display: inline; padding: 0; background: none; }
 .closing input:checked + span small { color: var(--weak); }

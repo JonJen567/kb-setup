@@ -3,7 +3,7 @@
 //! the devices folder, and shared through a list on GitHub that the maker of KB.Setup signs, as updates are.
 use crate::color::Rgb;
 use crate::devices::{self, key_place, Wire};
-use crate::engine::{Device, Info};
+use crate::engine::{resting, Device, Info, Keys};
 use crate::util::{lock, text, ticks, usb_text, Res};
 use hidapi::{DeviceInfo, HidDevice};
 use serde_json::{json, Value};
@@ -237,6 +237,7 @@ pub fn send_to(hid: &dyn Wire, m: &Message, bytes: &[u8]) -> Res<()> { match m.k
 
 static FILES: Mutex<Option<Arc<Vec<File>>>> = Mutex::new(None);
 static WANTED_DPI: Mutex<Vec<(String, i64)>> = Mutex::new(Vec::new());
+static BORROWED_DPI: Mutex<Option<(String, i64)>> = Mutex::new(None); // instead of that, during a game
 fn folder() -> PathBuf { crate::app::app().root.join("devices") }
 
 fn sum(bytes: &[u8]) -> String { Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect() }
@@ -343,12 +344,13 @@ pub fn open_for(file: &File, test: &Message, bytes: &[u8]) -> Res<HidDevice> {
 // ---- Driving it ----
 
 /// `heard`: whether it can be listened to, which not every part of a device allows. `lost`: when that last ended.
-pub struct FileDevice { file: File, hid: Option<Box<dyn Wire>>, heard: bool, lost: u64, sent: Option<Vec<[u8; 3]>>, settling: Option<(Vec<[u8; 3]>, u64)>, still: bool }
+pub struct FileDevice { file: File, hid: Option<Box<dyn Wire>>, heard: bool, lost: u64, sent: Option<Vec<[u8; 3]>>, settling: Option<(Vec<[u8; 3]>, u64)>, still: bool, only: Option<Keys> }
 impl FileDevice {
-    pub fn new(file: File) -> FileDevice { FileDevice { file, hid: None, heard: false, lost: 0, sent: None, settling: None, still: false } }
+    pub fn new(file: File) -> FileDevice { FileDevice { file, hid: None, heard: false, lost: 0, sent: None, settling: None, still: false, only: None } }
     pub fn info(file: &File) -> Info {
         let mut i = Info::new(&file.id(), &file.name, file.places(), if file.stored { 1000 } else { 50 }, if file.stored { 2000 } else { file.resend() });
         i.kind = Some(file.kind.clone());
+        i.keys = !file.stored && file.keys.iter().flatten().any(|k| k == "KeyW");
         i
     }
     fn write(&mut self, colours: &[[u8; 3]]) -> Res<()> {
@@ -403,11 +405,13 @@ impl Device for FileDevice {
     }
     fn send(&mut self, colors: &[Rgb]) -> Res<()> {
         if self.file.colour.is_empty() { return Ok(()); }
-        let frame: Vec<[u8; 3]> = colors.iter().map(|c| c.map(|v| v as u8)).collect();
+        let lit = |n: usize| self.only.as_ref().is_none_or(|o| self.file.keys.get(n).and_then(Option::as_ref).is_some_and(|k| o.contains(k)));
+        let frame: Vec<[u8; 3]> = colors.iter().enumerate().map(|(n, c)| if lit(n) { *c } else { resting(*c) }.map(|v| v as u8)).collect();
         if self.file.stored && !self.still { return Ok(()); }
         if self.file.stored && !settled(&self.sent, &mut self.settling, &frame, ticks()) { return Ok(()); }
         self.write(&frame)
     }
+    fn only(&mut self, keys: Option<&Keys>) { self.only = keys.filter(|_| Self::info(&self.file).keys).cloned(); }
     /// Most devices get their colours again and again, which tells when one has gone. One with only a DPI, or that keeps its colours, does not.
     fn check(&mut self) -> Res<()> {
         if !self.file.stored && !self.file.colour.is_empty() { return Ok(()); }
@@ -418,7 +422,10 @@ impl Device for FileDevice {
 
 // ---- DPI, for a mouse with a file ----
 
-fn wanted_dpi(id: &str) -> Option<i64> { lock(&WANTED_DPI).iter().find(|(i, _)| i == id).map(|(_, d)| *d) }
+fn wanted_dpi(id: &str) -> Option<i64> {
+    if let Some((_, dpi)) = lock(&BORROWED_DPI).as_ref().filter(|(i, _)| i == id) { return Some(*dpi); }
+    lock(&WANTED_DPI).iter().find(|(i, _)| i == id).map(|(_, d)| *d)
+}
 /// The connected mouse with DPI in its file, if any.
 pub fn dpi_mouse() -> Option<File> { present().into_iter().find(|f| f.dpi.is_some()) }
 pub fn dpi() -> Res<Value> {
@@ -426,16 +433,32 @@ pub fn dpi() -> Res<Value> {
     let d = f.dpi.as_ref().unwrap();
     Ok(json!({ "dpi": wanted_dpi(&f.id()), "min": d.min, "max": d.max, "step": d.step, "unread": true }))
 }
-pub fn set_dpi(dpi: &Value) -> Res<Value> {
+/// Sends the DPI and answers which mouse got which one.
+fn send_dpi(dpi: &Value) -> Res<(String, i64)> {
     let f = dpi_mouse().ok_or("The mouse is not connected")?;
     let d = f.dpi.as_ref().unwrap();
     let dpi = devices::allowed_dpi(dpi, (d.min, d.max, d.step))?;
     let first = d.messages.first().ok_or("The device file has no DPI messages")?;
     let hid = open_for(&f, first, &build(first, &[], dpi, 255))?;
     for m in &d.messages[1..] { send_to(&hid, m, &build(m, &[], dpi, 255))?; }
+    Ok((f.id(), dpi))
+}
+pub fn borrow_dpi(dpi: i64) -> Res<()> {
+    let now = send_dpi(&dpi.into())?;
+    *lock(&BORROWED_DPI) = Some(now);
+    Ok(())
+}
+/// A mouse that is away gets the DPI that was chosen for it when it is back.
+pub fn return_dpi(before: Option<i64>) -> Res<()> {
+    if lock(&BORROWED_DPI).take().is_some() && dpi_mouse().is_some() { if let Some(dpi) = before { send_dpi(&dpi.into())?; } }
+    Ok(())
+}
+pub fn set_dpi(dpi: &Value) -> Res<Value> {
+    let (id, dpi) = send_dpi(dpi)?;
+    *lock(&BORROWED_DPI) = None;
     let mut wanted = lock(&WANTED_DPI);
-    wanted.retain(|(i, _)| *i != f.id());
-    wanted.push((f.id(), dpi));
+    wanted.retain(|(i, _)| *i != id);
+    wanted.push((id, dpi));
     drop(wanted);
     self::dpi()
 }
@@ -612,6 +635,22 @@ mod tests {
         let mut mute = device(json!({ "dpi": { "messages": ["output: 05 {dpi:50}"], "min": 400, "max": 12000 } }));
         mute.begin(Box::new(Line { mute: true, ..Line::default() })).unwrap();
         assert!(mute.still_there(false).is_ok() && mute.still_there(true).is_err());
+    }
+
+    #[test]
+    fn only_the_keys_in_use_are_lit() {
+        let keyboard = |more: Value| { let mut v = json!({ "colour": ["output: 01 {rgb:0-2}"], "kind": "keyboard", "keys": ["KeyW", "KeyG", "light"] }); for (k, x) in more.as_object().unwrap() { v[k] = x.clone(); } device(v) };
+        let (mut k, line) = (keyboard(json!({})), Line::default());
+        assert!(FileDevice::info(&k.file).keys);
+        k.begin(Box::new(line.clone())).unwrap();
+        let white = [[250.0; 3]; 3];
+        k.only(Some(&Arc::new(vec!["KeyW".to_string()])));
+        k.send(&white).unwrap();
+        k.only(None);
+        k.send(&white).unwrap();
+        assert_eq!(*lock(&line.got), [vec![1, 250, 250, 250, 15, 15, 15, 15, 15, 15], vec![1, 250, 250, 250, 250, 250, 250, 250, 250, 250]]);
+        assert!(!FileDevice::info(&keyboard(json!({ "stored": true })).file).keys, "its memory wears");
+        assert!(!FileDevice::info(&keyboard(json!({ "keys": ["light", "light", "light"] })).file).keys, "where its keys are is not known");
     }
 
     #[test]

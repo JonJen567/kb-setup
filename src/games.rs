@@ -33,7 +33,7 @@ pub fn is_music(program: &str) -> bool { is_browser(program) || PLAYERS.iter().a
 
 /// Ocean is calm and, unlike the effects that follow the screen, costs the game nothing.
 fn defaults() -> Value {
-    json!({ "multiplayer": { "light": "ocean", "media": 40, "voice": "keep", "close": [] }, "story": { "light": "movie", "media": 20, "voice": 40, "close": [] } })
+    json!({ "multiplayer": { "light": "ocean", "media": 40, "voice": "keep", "dpi": "keep", "keys": [], "close": [] }, "story": { "light": "movie", "media": 20, "voice": 40, "dpi": "keep", "keys": [], "close": [] } })
 }
 
 fn any_case(pattern: &str) -> Regex { RegexBuilder::new(pattern).case_insensitive(true).build().expect("pattern") }
@@ -209,6 +209,8 @@ fn rule(key: &str, v: &Value) -> bool {
     match key {
         "light" => crate::state::is_id(v), // 'keep', 'off' or a scene id
         "media" | "voice" => *v == "keep" || is_whole(v, 0, 100),
+        "dpi" => *v == "keep" || is_whole(v, 50, 100_000),
+        "keys" => v.as_array().is_some_and(|a| a.len() <= 110 && a.iter().all(|k| k.as_str().is_some_and(|k| crate::devices::key_usage(k).is_some()))), // the ones that stay lit, and none for all
         "close" => v.as_array().is_some_and(|a| a.len() <= 30 && a.iter().all(is_program)),
         _ => false,
     }
@@ -227,6 +229,12 @@ pub trait Room: Send + Sync {
     /// The slider inside a program's player, from 0 to 1, when there is one that can be moved now. It is part of the volume
     /// above, and it is the one that is moved. Otherwise that is Windows' own.
     fn inside(&self, program: &str) -> Option<f64> { crate::app::app().media.inside(program) }
+    /// How fast the mouse is now, or why nobody knows.
+    fn dpi(&self) -> Res<i64>;
+    /// Another speed until the mode is over. What was chosen on the Mouse page stays what is saved.
+    fn borrow_dpi(&self, dpi: i64) -> Res<()>;
+    /// The mode is over: back to this speed, also when the mouse is away now. None leaves the one it has.
+    fn return_dpi(&self, before: Option<i64>) -> Res<()>;
 }
 
 /// The games that are open, and those to leave alone, with when each was last seen.
@@ -287,6 +295,11 @@ impl Games {
 
     pub fn saved(&self) -> Value { lock(&self.data).clone() }
     pub fn active(&self) -> bool { !lock(&self.data)["active"].is_null() }
+    /// The keys that stay lit in the mode that is on. As they are chosen now, so that a change is seen in the middle of a game too.
+    pub fn keys(&self) -> Option<Vec<String>> {
+        let d = lock(&self.data);
+        d["modes"][d["active"]["mode"].as_str()?]["keys"].as_array().map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
+    }
     fn busy(&self) -> bool { self.working.load(Ordering::SeqCst) > 0 }
     /// Whether it has to be known which programs are open.
     pub fn watching(&self) -> bool {
@@ -449,6 +462,15 @@ impl Games {
             self.active_set("set", "look", self.room.look());
             Ok(())
         });
+        self.part("Mouse", || {
+            let Some(dpi) = want["dpi"].as_i64() else { return Ok(()) };
+            let before = self.room.dpi()?; // without it there is no way back
+            if before == dpi { return Ok(()); }
+            self.room.borrow_dpi(dpi)?;
+            self.active_set("before", "dpi", before.into());
+            self.active_set("set", "dpi", dpi.into());
+            Ok(())
+        });
         self.room.save();
         let close: Vec<String> = want["close"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
         let mut closing: Vec<String> = Vec::new();
@@ -489,6 +511,10 @@ impl Games {
         let (before, set) = (&active["before"], &active["set"]);
         lock(&self.notes).clear();
         if set["look"].is_object() && self.room.look() == set["look"] { self.room.restore(&before["look"]); }
+        if let (Some(before), Some(set)) = (before["dpi"].as_i64(), set["dpi"].as_i64()) {
+            // Another speed than the mode gave it comes from the mouse's own button or the Mouse page.
+            self.part("Mouse", || self.room.return_dpi(if self.room.dpi().is_ok_and(|now| now != set) { None } else { Some(before) }));
+        }
         self.part("Volume", || {
             for (id, level) in set["levels"].as_object().into_iter().flatten() { lock(&self.data)["owed"][id] = json!({ "before": before["levels"][id], "set": level }); } // begun by an older version
             if lock(&self.data)["owed"].as_object().is_none_or(Map::is_empty) { return Ok(()); }
@@ -563,7 +589,7 @@ mod tests {
 
     /// levels: Windows' own slider and how loud now. players: the slider inside, for the programs that have one.
     #[derive(Default)]
-    struct Desk { look: Mutex<Value>, levels: Mutex<HashMap<String, (f64, f64)>>, players: Mutex<HashMap<String, Player>>, closed: Mutex<Vec<(String, bool)>>, saves: AtomicUsize, looks: AtomicUsize }
+    struct Desk { look: Mutex<Value>, levels: Mutex<HashMap<String, (f64, f64)>>, players: Mutex<HashMap<String, Player>>, closed: Mutex<Vec<(String, bool)>>, dpi: Mutex<Option<i64>>, returned: Mutex<Vec<Option<i64>>>, saves: AtomicUsize, looks: AtomicUsize }
     struct Player { level: f64, here: bool, answers: bool }
     impl Room for Arc<Desk> {
         fn look(&self) -> Value { lock(&self.look).clone() }
@@ -582,9 +608,66 @@ mod tests {
             Ok(())
         }
         fn inside(&self, program: &str) -> Option<f64> { lock(&self.players).get(program).filter(|p| p.here).map(|p| p.level) }
+        fn dpi(&self) -> Res<i64> { Ok(lock(&self.dpi).ok_or("The mouse is not connected")?) }
+        fn borrow_dpi(&self, dpi: i64) -> Res<()> { *lock(&self.dpi) = Some(dpi); Ok(()) }
+        fn return_dpi(&self, before: Option<i64>) -> Res<()> { lock(&self.returned).push(before); if before.is_some() { *lock(&self.dpi) = before; } Ok(()) }
     }
     fn settle(g: &Games) { for _ in 0..200 { sleep(10); if !g.busy() { return; } } panic!("still busy"); }
     fn level(d: &Desk, id: &str) -> f64 { lock(&d.levels)[id].0 }
+
+    #[test]
+    fn a_mode_says_which_keys_stay_lit() {
+        let g = Games::with(&json!({ "modes": { "story": { "light": "keep" } } }), Box::new(Arc::new(Desk::default())), 50);
+        for wrong in [json!("KeyW"), json!(["KeyW", "Kitten"]), json!([1]), Value::Null, json!(vec!["KeyW"; 111])] { assert!(g.change(&json!({ "mode": "story", "keys": wrong })).is_err()); }
+        g.change(&json!({ "mode": "story", "keys": ["KeyW", "ArrowUp", "ShiftLeft", "F12"] })).unwrap();
+        assert_eq!(g.keys(), None, "no game runs");
+        g.start("story").unwrap();
+        settle(&g);
+        assert_eq!(g.keys().unwrap(), ["KeyW", "ArrowUp", "ShiftLeft", "F12"]);
+        g.change(&json!({ "mode": "story", "keys": ["KeyW"] })).unwrap();
+        assert_eq!(g.keys().unwrap(), ["KeyW"], "changed in the middle of the game");
+        assert_eq!(Games::with(&g.saved(), Box::new(Arc::new(Desk::default())), 50).keys().unwrap(), ["KeyW"], "after a restart in the middle of it");
+        g.stop();
+        settle(&g);
+        assert_eq!(g.keys(), None);
+    }
+
+    #[test]
+    fn the_mouse_is_faster_in_a_game_and_goes_back() {
+        let desk = Arc::new(Desk::default());
+        let g = Games::with(&json!({ "modes": { "story": { "light": "keep" } } }), Box::new(desk.clone()), 50);
+        for wrong in [json!(20), json!("fast"), json!(800.5), Value::Null] { assert!(g.change(&json!({ "mode": "story", "dpi": wrong })).is_err()); }
+        g.start("story").unwrap();
+        g.stop();
+        assert!(lock(&desk.returned).is_empty(), "left alone from the start");
+        g.change(&json!({ "mode": "story", "dpi": 1600 })).unwrap();
+        g.start("story").unwrap();
+        assert_eq!(g.snapshot()["notes"], json!(["Mouse: The mouse is not connected"]));
+        g.stop();
+        *lock(&desk.dpi) = Some(800);
+        g.start("story").unwrap();
+        assert_eq!(*lock(&desk.dpi), Some(1600));
+        // As after a restart in the middle of the game.
+        let g = Games::with(&g.saved(), Box::new(desk.clone()), 50);
+        g.stop();
+        assert_eq!(*lock(&desk.dpi), Some(800));
+        // The button on the mouse was used meanwhile: that stays.
+        g.start("story").unwrap();
+        *lock(&desk.dpi) = Some(3200);
+        g.stop();
+        assert_eq!(*lock(&desk.dpi), Some(3200));
+        // Asleep at the end: it gets the speed when it is back.
+        *lock(&desk.dpi) = Some(800);
+        g.start("story").unwrap();
+        *lock(&desk.dpi) = None;
+        g.stop();
+        assert_eq!(*lock(&desk.returned), [Some(800), None, Some(800)]);
+        // It has that speed already.
+        *lock(&desk.dpi) = Some(1600);
+        g.start("story").unwrap();
+        g.stop();
+        assert_eq!(lock(&desk.returned).len(), 3);
+    }
 
     #[test]
     fn a_game_installed_since_the_start_is_found() {

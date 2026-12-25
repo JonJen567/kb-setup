@@ -65,6 +65,37 @@ fn name_of(speaker: &IMMDevice) -> String {
     if name.is_empty() { "Speaker".into() } else { name }
 }
 
+/// The real microphones, for the key that mutes them. Only their mute is read and set. Nothing is recorded.
+pub struct Microphones;
+impl crate::mic::Ears for Microphones {
+    fn all(&self) -> Res<Vec<crate::mic::Ear>> {
+        let look = || -> Win<Vec<crate::mic::Ear>> {
+            unsafe {
+                let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let usual: Vec<String> = [eCommunications, eConsole].iter().filter_map(|role| Some(take_text(all.GetDefaultAudioEndpoint(eCapture, *role).ok()?.GetId().ok()?))).collect();
+                let list = all.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+                let mut found = Vec::new();
+                for i in 0..list.GetCount()? {
+                    let device = list.Item(i)?;
+                    let id = take_text(device.GetId()?);
+                    let Ok(muted) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).and_then(|v| v.GetMute()) else { continue }; // just unplugged
+                    found.push(crate::mic::Ear { muted: muted.as_bool(), usual: usual.contains(&id), id });
+                }
+                Ok(found)
+            }
+        };
+        look().map_err(text)
+    }
+    fn mute(&self, id: &str, muted: bool) -> Res<()> {
+        let id = wide(id);
+        let set = || unsafe {
+            let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            all.GetDevice(PCWSTR(id.as_ptr()))?.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?.SetMute(muted, std::ptr::null::<GUID>())
+        };
+        set().map_err(text)
+    }
+}
+
 struct Program { id: String, name: String, sessions: Vec<(ISimpleAudioVolume, IAudioMeterInformation)> }
 
 /// Everything that has a volume now.

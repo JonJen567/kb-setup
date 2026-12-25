@@ -6,7 +6,7 @@ pub const LOOK: [&str; 6] = ["color", "brightness", "effect", "speed", "intensit
 
 pub fn defaults() -> Value {
     json!({ "power": true, "color": "#ff7a2f", "brightness": 80, "effect": "static", "speed": 40, "intensity": 50, "palette": ["#ff5a1f", "#ff2d6b", "#8a2bff"],
-        "scene": null, "devices": {}, "hue": {}, "groups": [], "scenes": [], "schedule": [], "places": {}, "flow": "right", "away": 0, "keys": true })
+        "scene": null, "devices": {}, "hue": {}, "groups": [], "scenes": [], "schedule": [], "places": {}, "flow": "right", "away": 0, "keys": true, "mic": "", "micLight": "all" })
 }
 
 /// The saved settings on top of the standard ones. What is of another kind than it should be, after a change by hand for example,
@@ -79,7 +79,9 @@ fn look_rule(key: &str, v: &Value) -> Option<bool> {
     })
 }
 fn room_rule(key: &str, v: &Value) -> Option<bool> {
-    match key { "power" | "keys" => Some(v.is_boolean()), "flow" => Some(v.as_str().is_some_and(|s| FLOWS.contains(&s))), "away" => Some(is_whole(v, 0, 240)), _ => look_rule(key, v) }
+    match key { "power" | "keys" => Some(v.is_boolean()), "flow" => Some(v.as_str().is_some_and(|s| FLOWS.contains(&s))), "away" => Some(is_whole(v, 0, 240)),
+        "mic" => Some(v == "" || v.as_str().is_some_and(|k| crate::mic::key(k).is_some())), "micLight" => Some(is_id(v)), // 'none', 'all' or a light on the desk
+        _ => look_rule(key, v) }
 }
 fn light_rule(key: &str, v: &Value) -> Option<bool> {
     match key { "on" | "included" => Some(v.is_boolean()), _ => look_rule(key, v).map(|ok| ok || v.is_null()) }
@@ -218,7 +220,7 @@ pub fn apply_scene(state: &Value, id: &str) -> Result<Value, String> {
 
 /// What has to be watched on the PC for the lights to show this state.
 #[derive(Clone, Copy, PartialEq, Default, Debug)]
-pub struct Needs { pub screen: bool, pub quick: bool, pub audio: bool, pub idle: bool, pub keys: bool, pub programs: bool }
+pub struct Needs { pub screen: bool, pub quick: bool, pub audio: bool, pub idle: bool, pub keys: bool, pub mic: Option<&'static str>, pub programs: bool }
 
 pub fn live_needs(state: &Value, device_ids: &[String]) -> Needs {
     let mut used = Vec::new();
@@ -229,7 +231,8 @@ pub fn live_needs(state: &Value, device_ids: &[String]) -> Needs {
         }
     }
     let has = |e: &str| used.iter().any(|u| u == e);
-    Needs { screen: has("screen") || has("movie"), quick: has("screen"), audio: has("music"), idle: state["away"].as_f64().unwrap_or(0.0) > 0.0, keys: state["keys"] == true, programs: false }
+    Needs { screen: has("screen") || has("movie"), quick: has("screen"), audio: has("music"), idle: state["away"].as_f64().unwrap_or(0.0) > 0.0, keys: state["keys"] == true,
+        mic: state["mic"].as_str().and_then(crate::mic::key), programs: false }
 }
 
 /// The newest entry whose time passed in the last `minutes`, without its slow fade: that moment is over.

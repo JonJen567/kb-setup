@@ -23,6 +23,7 @@ mod lamps;
 mod learn;
 mod live;
 mod media;
+mod mic;
 mod openrgb;
 mod picture;
 mod report;
@@ -106,7 +107,8 @@ fn main() {
         if !has("--background") { message("KB.Setup did not start. room-lights.log beside the program says why."); }
         std::process::exit(1);
     }
-    if has("--background") || window::show_open(port) || window::run(port, &root()) { return; }
+    let page = window::page(std::env::args());
+    if has("--background") || window::show_open(port, page) || window::run(port, &root(), page) { return; }
     // Without WebView2, Edge shows the page in a window that at least looks like one.
     let url = format!("http://127.0.0.1:{port}/");
     let edge = ["ProgramFiles(x86)", "ProgramFiles"].iter().filter_map(|v| std::env::var(v).ok())

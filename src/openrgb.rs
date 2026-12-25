@@ -4,7 +4,7 @@
 //! older and newer servers speak it and it has every field needed here.
 use crate::color::{round, Rgb};
 use crate::devices::{is_ours, CHANGES};
-use crate::engine::{Device, Info};
+use crate::engine::{resting, Device, Info, Keys};
 use crate::util::{lock, sleep, text, ticks, Res};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -62,7 +62,7 @@ pub fn mode_data(mode: &Mode, colors: &[Rgb]) -> Vec<u8> {
 #[derive(Clone, Debug)]
 pub struct Mode { pub index: u32, pub name: String, flags: u32, color_mode: u32, pub colors: usize, raw: Vec<u8> }
 #[derive(Debug)]
-pub struct Description { kind: u32, pub name: String, serial: String, location: String, active: i32, pub modes: Vec<Mode>, leds: usize, pub places: Vec<f64>, pub zones: Vec<Zone> }
+pub struct Description { kind: u32, pub name: String, serial: String, location: String, active: i32, pub modes: Vec<Mode>, leds: usize, pub places: Vec<f64>, pub zones: Vec<Zone>, pub keys: Vec<Option<String>> } // keys: which one each light is under
 
 /// A part of a device, such as a fan or a strip. Where least and most differ, people set how many lights it has.
 #[derive(Debug)]
@@ -129,7 +129,40 @@ pub fn parse(data: &[u8], protocol: u32) -> Res<Description> {
     }
     let leds = p.short()?;
     places.resize(leds, 0.5);
-    Ok(Description { kind, name, serial, location, active, modes, leds, places, zones })
+    let mut keys = Vec::new();
+    for _ in 0..leds { let Ok(called) = p.text().and_then(|name| p.long().map(|_| name)) else { break }; keys.push(key_called(&called)); } // the lights work without their names too
+    Ok(Description { kind, name, serial, location, active, modes, leds, places, zones, keys })
+}
+
+/// The colours a device gets for a frame, for the tests.
+#[cfg(test)]
+pub fn painted(c: &Description, colors: &[Rgb], only: Option<Vec<String>>) -> (bool, Vec<Rgb>) {
+    let mode = pick_mode(&c.modes).unwrap();
+    let (info, map) = describe("x", "x", c, is_live(mode), &(0..c.leds).collect::<Vec<_>>(), 0, 1);
+    let hub = || Hub { ready: true, number: 0, mode: mode.clone(), before: None, live: true, entered: false, shown: false, all: vec![Rgb::default(); c.leds], dirty: false, at: 0, active: HashSet::new() };
+    let part = Part { id: "x".into(), hub: Arc::new(Mutex::new(hub())), map, written: None, waiting: None, keys: c.keys.clone(), only: only.map(Arc::new) };
+    let mut hub = hub();
+    part.paint(&mut hub, &vec![colors[0]; info.positions.len()]);
+    (info.keys, hub.all)
+}
+
+/// The key that OpenRGB means with the name of a light, as a browser calls it. Only those that someone can choose on the page.
+pub fn key_called(light: &str) -> Option<String> {
+    let key = light.strip_prefix("Key: ")?;
+    let key = key.strip_suffix(" (ISO)").or(key.strip_suffix(" (ANSI)")).unwrap_or(key);
+    let number = |k: &str| k.parse::<u8>().is_ok_and(|n| (1..=12).contains(&n));
+    Some(match key {
+        "Escape" | "Tab" | "Space" | "Enter" => key.into(),
+        "Caps Lock" => "CapsLock".into(),
+        "Left Shift" => "ShiftLeft".into(), "Right Shift" => "ShiftRight".into(),
+        "Left Control" => "ControlLeft".into(), "Right Control" => "ControlRight".into(),
+        "Left Alt" => "AltLeft".into(), "Right Alt" => "AltRight".into(),
+        "Up Arrow" => "ArrowUp".into(), "Down Arrow" => "ArrowDown".into(), "Left Arrow" => "ArrowLeft".into(), "Right Arrow" => "ArrowRight".into(),
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_uppercase() => format!("Key{k}"),
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_digit() => format!("Digit{k}"),
+        k if k.strip_prefix('F').is_some_and(number) => k.into(),
+        _ => return None,
+    })
 }
 
 /// The mode to show colours with, in the order OpenRGB itself prefers.
@@ -220,9 +253,18 @@ struct Part {
     map: Vec<(usize, usize)>, // which light on the device, and its place in the colours
     written: Option<Vec<Rgb>>,
     waiting: Option<(Vec<Rgb>, u64)>,
+    keys: Vec<Option<String>>, // which key each light on the device is under
+    only: Option<Keys>, // the ones that stay lit
 }
 impl Part {
-    fn paint(&self, hub: &mut Hub, colors: &[Rgb]) { for (led, place) in &self.map { if let Some(c) = hub.all.get_mut(*led) { *c = colors.get(*place).copied().unwrap_or_default(); } } }
+    fn paint(&self, hub: &mut Hub, colors: &[Rgb]) {
+        for (led, place) in &self.map {
+            let Some(c) = hub.all.get_mut(*led) else { continue };
+            let color = colors.get(*place).copied().unwrap_or_default();
+            let lit = self.only.as_ref().is_none_or(|o| self.keys.get(*led).and_then(Option::as_ref).is_some_and(|k| o.contains(k)));
+            *c = if lit { color } else { resting(color) };
+        }
+    }
 }
 
 /// The same, in the form the engine drives.
@@ -239,12 +281,14 @@ fn describe(id: &str, name: &str, c: &Description, live: bool, leds: &[usize], n
     let positions = if used.is_empty() { vec![(from + to) / 2.0] } else { used.iter().map(|s| from + (to - from) * *s as f64 / (STEPS - 1.0)).collect() };
     let mut info = Info::new(id, name, positions, 80, if live { 5000 } else { 500 });
     info.kind = kind.map(str::to_string);
+    info.keys = kind == Some("keyboard") && live && leds.iter().any(|led| c.keys.get(*led).is_some_and(|k| k.as_deref() == Some("KeyW")));
     if of > 1 { info.depth_at = Some(0.3 + 0.4 * nth as f64 / (of - 1) as f64); } // behind each other on the map, not on one spot
     (info, leds.iter().zip(&steps).map(|(led, s)| (*led, used.iter().position(|u| u == s).unwrap_or(0))).collect())
 }
 
 impl Device for RgbDevice {
     fn holds(&mut self, still: bool) { self.still = still; }
+    fn only(&mut self, keys: Option<&Keys>) { let mut part = lock(&self.part); part.only = keys.filter(|_| part.keys.iter().any(Option::is_some)).cloned(); }
     fn doubt(&self) -> &'static str { if self.hyperx { "If it stays dark, close OpenRGB: KB.Setup can light this keyboard by itself" } else { "" } }
     fn connect(&mut self) -> Res<()> {
         let mut part = lock(&self.part);
@@ -483,12 +527,12 @@ impl OpenRgb {
                     let mut part = lock(&known.part);
                     if lock(&part.hub).active.contains(&id) { lock(&hub).active.insert(id.clone()); }
                     let fits = part.written.as_ref().is_some_and(|w| w.len() == info.positions.len());
-                    (part.hub, part.map, part.waiting) = (hub.clone(), map, None);
+                    (part.hub, part.map, part.waiting, part.keys) = (hub.clone(), map, None, c.keys.clone());
                     let colors = if live && fits { part.written.clone() } else { part.written = None; None };
                     if let Some(colors) = colors { part.paint(&mut lock(&hub), &colors); } // it goes on with what it showed
                     *lock(&known.info) = info;
                 } else {
-                    let (info, part) = (Arc::new(Mutex::new(info)), Arc::new(Mutex::new(Part { id: id.clone(), hub: hub.clone(), map, written: None, waiting: None })));
+                    let (info, part) = (Arc::new(Mutex::new(info)), Arc::new(Mutex::new(Part { id: id.clone(), hub: hub.clone(), map, written: None, waiting: None, keys: c.keys.clone(), only: None })));
                     devices.push(Known { id, base: base.clone(), info: info.clone(), part: part.clone() });
                     (self.add)(info, Box::new(RgbDevice { part, link: self.link.clone(), still: false, hyperx: crate::hyperx::at(&c.location) }));
                 }

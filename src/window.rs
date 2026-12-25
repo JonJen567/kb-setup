@@ -23,6 +23,12 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, SetProcessDpiA
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const TINT: u32 = WM_APP + 1; // sent by the service when another theme is chosen
+const TURN: u32 = WM_APP + 2; // to one of the pages below, asked for by the next start of the program
+/// The pages of the program, as in `app.js`. Other programs can open it on one of them with `--page=storage`.
+pub const PAGES: [&str; 8] = ["lights", "own", "air", "sound", "games", "mouse", "storage", "setup"];
+pub fn page(words: impl Iterator<Item = String>) -> Option<usize> {
+    words.filter_map(|w| w.strip_prefix("--page=").map(str::to_owned)).find_map(|p| PAGES.iter().position(|q| *q == p))
+}
 const SIZE: (i32, i32) = (1240, 860);
 const LEAST: (i32, i32) = (760, 560);
 
@@ -78,6 +84,7 @@ unsafe fn with(id: GUID, work: fn(Object, Object), give: impl FnOnce(Object) -> 
 }
 
 static PAGE: OnceLock<String> = OnceLock::new();
+static FIRST: OnceLock<Option<usize>> = OnceLock::new(); // the page it opens on, when one was asked for
 static BACK: OnceLock<([u8; 3], bool)> = OnceLock::new(); // the page's own colour, so nothing flashes in another, and whether it is light
 static PLACE: OnceLock<PathBuf> = OnceLock::new();
 static CONTROLLER: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -99,15 +106,21 @@ fn library() -> Option<PathBuf> {
     read(HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY).or_else(|| read(HKEY_CURRENT_USER, RRF_RT_REG_SZ))
 }
 
-/// Brings an open window to the front. False when there is none.
-pub fn show_open(port: u16) -> bool {
+/// Brings an open window to the front, on the page that is asked for. False when there is none.
+pub fn show_open(port: u16, page: Option<usize>) -> bool {
     let name = wide(&class(port));
     unsafe {
         let Ok(w) = FindWindowW(PCWSTR(name.as_ptr()), PCWSTR::null()) else { return false };
         if IsIconic(w).as_bool() { let _ = ShowWindow(w, SW_RESTORE); }
         let _ = SetForegroundWindow(w);
+        if let Some(n) = page { let _ = PostMessageW(Some(w), TURN, WPARAM(n), LPARAM(0)); }
     }
     true
+}
+/// Loads the page of the window, or only turns to another part of it when it is there already.
+unsafe fn load(page: Object, part: Option<usize>) {
+    let address = wide(&format!("{}{}", PAGE.get().map_or("", |p| p), part.and_then(|n| PAGES.get(n)).map(|p| format!("#{p}")).unwrap_or_default()));
+    ask!(page, 5, address.as_ptr() => *const u16);
 }
 /// Gives the open window, if there is one, the colour of the page.
 pub fn tint(port: u16, (back, light): ([u8; 3], bool)) {
@@ -127,9 +140,10 @@ fn back(root: &Path) -> ([u8; 3], bool) {
 fn class(port: u16) -> String { format!("KB.Setup window {port}") }
 
 /// Opens the window and stays until it is closed. False when this PC cannot show it, so that a browser has to.
-pub fn run(port: u16, root: &Path) -> bool {
+pub fn run(port: u16, root: &Path, page: Option<usize>) -> bool {
     let Some(library) = library() else { return false };
     let _ = PAGE.set(format!("http://127.0.0.1:{port}/"));
+    let _ = FIRST.set(page);
     let _ = BACK.set(back(root));
     let folder = root.join("window"); // what WebView2 keeps for itself
     let _ = std::fs::create_dir_all(&folder);
@@ -216,6 +230,10 @@ unsafe extern "system" fn on_message(w: HWND, m: u32, a: WPARAM, b: LPARAM) -> L
             (*(b.0 as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: scaled(LEAST.0), y: scaled(LEAST.1) };
         }
         TINT => dye(w, a.0 as u32, b.0 == 1),
+        TURN if !view.is_null() => {
+            let mut page: Object = null_mut();
+            if ask!(view, 25, &mut page => *mut Object) >= 0 && !page.is_null() { load(page, Some(a.0)); ask!(page, 2); }
+        }
         WM_DPICHANGED => {
             let r = &*(b.0 as *const RECT);
             let _ = SetWindowPos(w, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -286,8 +304,7 @@ fn controller_ready(code: Object, view: Object) {
         with(CLOSES, |_, _| { let _ = DestroyWindow(window()); }, |h| ask!(page, 59, h => Object, n => *mut i64));
         fit(window(), view, false);
         ask!(view, 12, 0 => i32);
-        let address = wide(PAGE.get().map_or("", |p| p));
-        ask!(page, 5, address.as_ptr() => *const u16);
+        load(page, FIRST.get().copied().flatten());
     }
 }
 

@@ -533,6 +533,50 @@ fn controller(kind: u32, name: &str, zones: &[(&str, u32)], flags: u32) -> Vec<u
 }
 
 #[test]
+fn openrgb_says_which_key_a_light_is_under() {
+    for (light, key) in [("Key: W", "KeyW"), ("Key: 1", "Digit1"), ("Key: F12", "F12"), ("Key: Left Shift", "ShiftLeft"), ("Key: Enter (ISO)", "Enter"), ("Key: Up Arrow", "ArrowUp"), ("Key: Space", "Space")] {
+        assert_eq!(openrgb::key_called(light).as_deref(), Some(key));
+        assert!(crate::devices::key_usage(key).is_some());
+    }
+    for light in ["Key: F13", "Key: F0", "Key: Number Pad 8", "Key: \u{c6}", "Logo", "W", "Key: "] { assert_eq!(openrgb::key_called(light), None, "{light}"); }
+    let mut d = openrgb::parse(&controller(5, "Board", &[("Keyboard", 3)], 32), 3).unwrap();
+    assert_eq!(d.keys, [None, None, None]);
+    let white = [[250.0; 3]];
+    assert_eq!(openrgb::painted(&d, &white, None), (false, vec![[250.0; 3]; 3]));
+    d.keys = vec![Some("KeyW".into()), Some("KeyG".into()), None];
+    assert_eq!(openrgb::painted(&d, &white, Some(vec!["KeyW".into()])), (true, vec![[250.0; 3], [15.0; 3], [15.0; 3]]));
+}
+
+#[test]
+fn a_muted_microphone_is_shown() {
+    let state = json!({ "power": true, "effect": "static", "color": "#0000ff", "brightness": 100, "micLight": "all" });
+    let engine = engine::Engine::new(&state, Default::default());
+    let seen = Notes::default();
+    let (info, device) = stands(0, &seen, 0, 0);
+    engine.add(info, device);
+    let last = || util::lock(&seen).iter().rev().find(|(_, s)| s.contains("shows")).map(|(_, s)| s.clone()).unwrap_or_default();
+    wait_for(|| last() == "first shows 0");
+    let turn = |key: &str, value: Value| { engine.set(false, |s| { let mut s = s.clone(); s[key] = value.clone(); Ok(s) }).unwrap(); };
+    engine.show_muted(true);
+    wait_for(|| last() == "first shows 255");
+    turn("micLight", json!("none"));
+    wait_for(|| last() == "first shows 0");
+    turn("micLight", json!("lamp"));
+    wait_for(|| last() == "first shows 255");
+    turn("power", json!(false));
+    wait_for(|| last() == "first shows 0"); // what is off stays off
+    turn("power", json!(true));
+    wait_for(|| last() == "first shows 255");
+    engine.show_muted(false);
+    wait_for(|| last() == "first shows 0");
+    engine.stop();
+    for (patch, fine) in [(json!({ "mic": "Pause" }), true), (json!({ "mic": "" }), true), (json!({ "mic": "KeyA" }), false), (json!({ "mic": null }), false), (json!({ "micLight": "none" }), true), (json!({ "micLight": 3 }), false)] {
+        assert_eq!(state::apply_patch(&state::defaults(), &patch).is_ok(), fine, "{patch}");
+    }
+    assert_eq!(state::live_needs(&state::defaults(), &[]).mic, None, "off from the start");
+}
+
+#[test]
 fn connectors_tell_how_much_room_they_have() {
     // The invented controllers have room for 60 on each part.
     let board = |kind| openrgb::connectors(2, &openrgb::parse(&controller(kind, "Board", &[("Header", 0), ("Header", 9), ("", 0), ("Board logo", 1)], 32), 3).unwrap());
@@ -881,4 +925,16 @@ fn a_fault_in_one_driver_is_seen_and_gets_over() {
     assert!(!engine.connected("lamp"));
     wait_for(|| engine.connected("lamp"));
     engine.stop();
+}
+
+#[test]
+fn another_program_can_ask_for_a_page() {
+    let page = |words: &[&str]| crate::window::page(words.iter().map(|w| w.to_string()));
+    assert_eq!(page(&["KB.Setup.exe", "--page=storage"]), Some(6));
+    assert_eq!(page(&["--page=lights"]), Some(0));
+    for other in ["--page=", "--page=nothing", "--page=storage#x", "page=storage", "--page"] { assert_eq!(page(&["KB.Setup.exe", other]), None, "{other}"); }
+    // Each of them is in the menu of the page itself.
+    let html = include_str!("../public/index.html");
+    for name in crate::window::PAGES { assert!(html.contains(&format!("data-tab=\"{name}\"")), "{name}"); }
+    assert_eq!(html.matches("data-tab=\"").count(), crate::window::PAGES.len());
 }

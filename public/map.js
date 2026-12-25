@@ -151,7 +151,7 @@ function paintMap(at, lit) {
       const { positions } = standardOf(ref);
       const from = Math.min(...positions);
       const span = Math.max(...positions) - from;
-      const parts = spotsOf(ref).map((spot) => ({ k: span ? (spot.own - from) / span : 0, color: `rgb(${at(own, spot).join()})` })).sort((a, b) => a.k - b.k);
+      const parts = spotsOf(ref).map((spot) => ({ k: span ? (spot.own - from) / span : 0, color: `rgb(${at(own, spot, undefined, ref).join()})` })).sort((a, b) => a.k - b.k);
       look = parts.length > 1 && span ? `linear-gradient(to right, ${parts.map((p) => `${p.color} ${(p.k * 100).toFixed(1)}%`).join()})` : parts[0].color;
       glow = parts[parts.length >> 1].color;
     }

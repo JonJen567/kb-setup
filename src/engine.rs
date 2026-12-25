@@ -29,6 +29,7 @@ pub struct Info {
     pub keep_alive: u64,     // the same colours are sent again after this long
     pub depth_at: Option<f64>,   // its own depth on the map, when it has one
     pub part_of: Option<String>, // the device it is a fan or strip of
+    pub keys: bool, // a keyboard of which it is known where each key is, so that some can be lit alone
 }
 impl Info {
     /// How near it stands on the map as standard, from 0 far away to 1 where one sits.
@@ -39,7 +40,7 @@ impl Info {
         }
     }
     pub fn new(id: &str, name: &str, positions: Vec<f64>, interval: u64, keep_alive: u64) -> Info {
-        Info { id: id.into(), name: name.into(), kind: None, positions, interval, keep_alive, depth_at: None, part_of: None }
+        Info { id: id.into(), name: name.into(), kind: None, positions, interval, keep_alive, depth_at: None, part_of: None, keys: false }
     }
 }
 
@@ -53,10 +54,16 @@ pub trait Device: Send {
     fn release(&mut self) -> Res<()> { Ok(()) }
     /// Told before each frame whether the light only holds a colour, for devices that should not be written to all the time.
     fn holds(&mut self, _still: bool) {}
+    /// Told before each frame which keys stay lit, by the names browsers give them. The others are `resting`. None: all are lit.
+    fn only(&mut self, _keys: Option<&Keys>) {}
     /// What its owner should know while it seems to work.
     fn doubt(&self) -> &'static str { "" }
     fn close(&mut self) {}
 }
+
+pub type Keys = Arc<Vec<String>>;
+/// What is left of a colour on a key that is not used: enough to find it in the dark.
+pub fn resting(color: Rgb) -> Rgb { scale(color, 0.06) }
 
 pub struct Entry { pub info: Arc<Mutex<Info>>, pub status: Mutex<Status>, gone: AtomicBool, warned: AtomicBool } // warned: of a low battery, until it was charged
 #[derive(Clone)]
@@ -74,15 +81,18 @@ impl Count {
         if now < self.end { COUNTED + (1.0 - COUNTED) * ((self.end - now) as f64 / self.whole as f64).min(1.0) } else if now < self.end + ENDING { 0.02 } else { 1.0 }
     }
 }
-struct Room { state: Value, away: bool, fade: Option<Fade>, ramp: Option<Ramp>, count: Option<Count> }
+/// `muted`: the microphone, for the lights that show it. `only`: the keys that a game mode keeps lit.
+struct Room { state: Value, away: bool, fade: Option<Fade>, ramp: Option<Ramp>, count: Option<Count>, muted: bool, only: Option<Keys> }
 
 impl Room {
     /// Whether a device only holds a colour or is dark: no effect moves, and no slow fade or timer runs.
     fn still(&self, id: &str) -> bool {
         let own = &self.state["devices"][id];
-        let off = self.away || self.state["power"] != true || own["on"] == false;
-        off || self.ramp.is_none() && self.count.is_none() && look(&self.state, own).effect == "static"
+        self.dark(id) || self.ramp.is_none() && self.count.is_none() && look(&self.state, own).effect == "static"
     }
+    fn dark(&self, id: &str) -> bool { self.away || self.state["power"] != true || self.state["devices"][id]["on"] == false }
+    /// Whether a device is red now, as the microphone is muted. One that is off stays off.
+    fn signs(&self, id: &str) -> bool { self.muted && !self.dark(id) && [json!("all"), json!(id)].contains(&self.state["micLight"]) }
     /// For how long the last change has been gliding in. None when it has arrived.
     fn gliding(&self, now: u64) -> Option<u64> { self.fade.as_ref().map(|f| now.saturating_sub(f.at)).filter(|since| *since < CROSSFADE as u64) }
     fn dim(&self, now: u64) -> f64 {
@@ -131,7 +141,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(saved: &Value, live: Arc<Live>) -> Arc<Engine> {
         Arc::new(Engine {
-            room: Mutex::new(Room { state: crate::state::from_saved(saved), away: false, fade: None, ramp: None, count: None }),
+            room: Mutex::new(Room { state: crate::state::from_saved(saved), away: false, fade: None, ramp: None, count: None, muted: false, only: None }),
             changes: Mutex::default(), changed: Condvar::new(), entries: Mutex::default(), leaving: Mutex::default(), threads: Mutex::default(), live, names: Mutex::default(), blink: Mutex::default(), running: AtomicBool::new(true), on_found: OnceLock::new(),
         })
     }
@@ -230,6 +240,14 @@ impl Engine {
     }
     pub fn counting(&self) -> bool { lock(&self.room).count.is_some() }
 
+    /// The microphone was muted or opened. The lights that show it do so at once.
+    pub fn show_muted(&self, muted: bool) { if lock(&self.room).muted != muted { self.change(|room| room.muted = muted); } }
+    /// The keys that stay lit in the game that runs. None or an empty list: all of them.
+    pub fn light_only(&self, keys: Option<Vec<String>>) {
+        let keys = keys.filter(|k| !k.is_empty()).map(Arc::new);
+        if lock(&self.room).only != keys { self.change(|room| room.only = keys); }
+    }
+
     /// Ends a finished ramp. Returns true when it switched the room off.
     pub fn settle(&self, now: u64) -> bool {
         let mut room = lock(&self.room);
@@ -243,6 +261,10 @@ impl Engine {
     /// The colours of a device at this moment, and whether they stay so until something changes.
     fn colors(&self, info: &Info, now: u64) -> (Vec<Rgb>, bool) {
         if let Some(lit) = self.blinking(&format!("devices/{}", info.id), now) { return (vec![if lit { [255.0; 3] } else { [0.0; 3] }; info.positions.len()], false); }
+        {
+            let room = lock(&self.room);
+            if room.signs(&info.id) { return (vec![scale([255.0, 0.0, 0.0], look(&room.state, &room.state["devices"][&info.id]).brightness / 100.0); info.positions.len()], true); }
+        }
         let live = self.live.readings();
         let colors = self.glide(now, |state, dim| frame(state, info, effect_time(), &live, dim));
         let room = lock(&self.room);
@@ -282,6 +304,7 @@ impl Engine {
         self.wake();
         lock(&self.threads).retain(|t| !t.is_finished());
     }
+    #[cfg(test)]
     pub fn still(&self, id: &str) -> bool { lock(&self.room).still(id) }
     fn wanted(&self, entry: &Entry) -> bool { self.running() && !entry.gone.load(Ordering::Relaxed) }
 
@@ -304,13 +327,18 @@ impl Engine {
     fn show(&self, entry: &Entry, device: &mut dyn Device) -> Res<()> {
         device.connect()?;
         if let Some(found) = self.on_found.get() { let id = lock(&entry.info).id.clone(); found(&id); } // without holding the device: the page may ask for it
-        let (mut last, mut sent_at, mut battery_at, mut look_at) = (None, 0, 0, ticks());
+        let (mut last, mut lit, mut sent_at, mut battery_at, mut look_at) = (None, None, 0, 0, ticks());
+        device.only(None);
         while self.wanted(entry) {
             let (seen, began) = (*lock(&self.changes), ticks()); // before the room is looked at, so that no change is missed
             let info = lock(&entry.info).clone();
             let (colors, stay) = self.colors(&info, began);
-            device.holds(self.still(&info.id));
-            if last.as_ref() != Some(&colors) || began.saturating_sub(sent_at) >= info.keep_alive {
+            // A sign that comes and goes is not for a device that writes each colour into its memory.
+            let (still, only) = { let room = lock(&self.room); let signs = room.signs(&info.id); (!signs && room.still(&info.id), room.only.clone().filter(|_| !signs)) };
+            device.holds(still);
+            let other = only != lit;
+            if other { device.only(only.as_ref()); lit = only; }
+            if other || last.as_ref() != Some(&colors) || began.saturating_sub(sent_at) >= info.keep_alive {
                 device.send(&colors)?;
                 last = Some(colors);
                 sent_at = began;
@@ -350,7 +378,7 @@ impl Engine {
             let info = lock(&e.info).clone();
             if !found.contains(&info.id) || info.positions.is_empty() { return None; }
             let s = lock(&e.status).clone();
-            Some(json!({ "id": info.id, "name": self.name_of(&info), "kind": info.kind, "positions": info.positions, "depth": info.depth(), "status": s.status, "detail": s.detail,
+            Some(json!({ "id": info.id, "name": self.name_of(&info), "kind": info.kind, "positions": info.positions, "depth": info.depth(), "status": s.status, "detail": s.detail, "keys": info.keys,
                 "battery": s.battery.map(|(percent, charging)| json!({ "percent": percent, "charging": charging })) }))
         }).collect()
     }
