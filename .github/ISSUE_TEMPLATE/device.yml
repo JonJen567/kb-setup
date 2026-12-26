@@ -1,0 +1,51 @@
+name: A device
+description: Ask for one that is missing, send a device file, or tell how yours works
+labels: [enhancement]
+title: "Device: "
+body:
+  - type: dropdown
+    id: about
+    attributes:
+      label: What is it about?
+      options:
+        - I miss support for it
+        - I made a device file for it
+        - It works
+        - It is there, but something does not work
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Maker and model
+      placeholder: Corsair K70 RGB
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind?
+      options:
+        - Keyboard
+        - Mouse
+        - Headset or mousepad
+        - Lamp or light strip
+        - Fan, memory, graphics card or motherboard
+        - Controller
+        - Air conditioner, fan or humidifier for the room
+        - Smart plug
+        - Speaker
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: numbers
+    attributes:
+      label: Its numbers, for something on USB
+      description: "Device Manager, the device, Details, Hardware Ids: the four signs after VID_ and PID_."
+      placeholder: 1b1c, 1b7c
+  - type: textarea
+    id: more
+    attributes:
+      label: What can it do, or how did it go?
+      description: What its maker's program can change, such as colours, single keys or DPI. Drop a device file here, or paste its text. Leave out addresses and serial numbers.

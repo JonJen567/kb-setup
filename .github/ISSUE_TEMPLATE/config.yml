@@ -1,0 +1,9 @@
+# Blank issues stay on: KB.Setup itself opens one with the numbers of the device filled in ("Ask for it").
+blank_issues_enabled: true
+contact_links:
+  - name: A hole in security
+    url: https://github.com/JonJen567/kb-setup/security
+    about: Tell us in private, under Report a vulnerability.
+  - name: The home screen, the bar or the app menu
+    url: https://github.com/JonJen567/kb-home/issues/new/choose
+    about: That is KB.Home.

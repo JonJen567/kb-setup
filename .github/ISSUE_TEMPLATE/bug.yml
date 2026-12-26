@@ -1,0 +1,37 @@
+name: Something is wrong
+description: It does not do what it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Everyone can read this. Leave out names, addresses and keys. For a hole in security, use the Security tab instead.
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: And what did you expect? A picture helps, if nothing private is in it.
+      placeholder: The keyboard goes dark after a game, and stays dark until I restart KB.Setup.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it too?
+      placeholder: |
+        1. Start a game
+        2. Close it
+        3. ...
+  - type: textarea
+    id: report
+    attributes:
+      label: The text from KB.Setup
+      description: On the Setup page, open "Something is wrong" under Help and press Copy. It has the versions and devices, and leaves out names, addresses, keys and folders. Read it before you paste it.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Which device is it about?
+      description: Maker and model, if it is about one.
+      placeholder: Nanoleaf Lines
