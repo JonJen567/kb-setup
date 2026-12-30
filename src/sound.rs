@@ -1,7 +1,7 @@
 //! Windows' sound volumes: the speaker in use and every program that has sound open.
 //! The mixer runs only while the page or a game mode asks for it. Nothing is recorded; it only reads and sets volumes.
 use crate::util::{compare, lock, now, sleep, spawn, stem, text, wide, Res};
-use crate::win::{description, file_of, icon, use_com};
+use crate::win::{file_of, icon, program, use_com};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -119,7 +119,7 @@ impl Mixer {
                         let name = if file.is_empty() { WINDOWS.into() } else {
                             lock(names).entry(file.clone()).or_insert_with(|| {
                                 if let Some(png) = icon(&file) { lock(icons).insert(id.into(), png); } // without one the page shows its first letter
-                                description(&file).filter(|n| n.encode_utf16().count() <= 40).unwrap_or_else(|| id.into())
+                                program(&file)
                             }).clone()
                         };
                         m.programs.push(Program { id: id.into(), name, sessions: Vec::new() });

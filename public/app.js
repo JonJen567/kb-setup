@@ -173,6 +173,7 @@ $('lostBack').onclick = () => {
   const { list, at, one } = lost, now = data.state[list];
   lost = null; showLost();
   if (!now.some((x) => x.id === one.id)) change({ [list]: [...now.slice(0, at), one, ...now.slice(at)] });
+  else render(); // it is back already, and the keyboard still needs a place to go
 };
 
 function buildScenes() {
@@ -183,7 +184,7 @@ function buildScenes() {
     const remove = el('button', { type: 'button', className: 'remove', textContent: 'Delete', aria: { label: `Delete ${s.name}` },
       onclick: () => deleteFrom('scenes', s.id, s.name) });
     const share = el('button', { type: 'button', className: 'remove share', textContent: 'Share', aria: { label: `Save ${s.name} as a file` }, onclick: () => shareScene(s) });
-    return el('div', { className: 'card' }, button, ...(saved ? [share, remove] : []));
+    return el('div', { className: saved ? 'card own' : 'card' }, button, ...(saved ? [share, remove] : []));
   };
   $('scenes').replaceChildren(
     ...Scenes.BUILT_IN.map((s) => card(s, false)), ...data.state.scenes.map((s) => card(s, true)),
@@ -245,8 +246,10 @@ function sunText({ sun, shift }) {
   const moved = shift ? (SHIFTS.find(([m]) => m === shift)?.[1] || `${Math.abs(shift)} min ${shift < 0 ? 'before' : 'after'}`).toLowerCase() : '';
   return `${moved ? `${moved.charAt(0).toUpperCase()}${moved.slice(1)} ${name.toLowerCase()}` : name}${data.sun.place ? '' : ', waits until you choose your town'}. `;
 }
+// What a time can do besides the lights. The names are those of fan::scheduled.
+const FAN_TIMES = { 'fan-on': 'Fan on', 'fan-off': 'Fan off', 'fan-night': 'Fan: Night', 'fan-party': 'Fan: Party' };
 function timerText({ days, action, fade }) {
-  const what = { on: 'Turn on', off: 'Turn off' }[action] || allScenes().find((s) => s.id === action)?.name || 'Deleted scene';
+  const what = { on: 'Turn on', off: 'Turn off', ...FAN_TIMES }[action] || allScenes().find((s) => s.id === action)?.name || 'Deleted scene';
   return [what, `${dayText(days)}${fade ? `, fading over ${fade} min` : ''}`];
 }
 
@@ -269,17 +272,20 @@ function editTimer(s) {
   $('timerShift').value = timer.shift || 0;
   if (!$('timerShift').value) $('timerShift').value = 0;
   askTown = false;
-  $('timerAction').replaceChildren(...[['on', 'Turn on'], ['off', 'Turn off'], ...allScenes().map((x) => [x.id, x.name])]
+  $('timerAction').replaceChildren(...[['on', 'Turn on'], ['off', 'Turn off'], ...allScenes().map((x) => [x.id, x.name]), ...(data.fan.ip || FAN_TIMES[timer.action] ? Object.entries(FAN_TIMES) : [])]
     .map(([value, textContent]) => el('option', { value, textContent })));
   $('timerAction').value = timer.action;
   if (!$('timerAction').value) $('timerAction').value = 'on';
   $('timerFade').value = timer.fade;
+  showFade();
   document.querySelectorAll('#timerDays input').forEach((i) => { i.checked = timer.days.includes(+i.value); });
   $('timerDelete').hidden = !s;
   $('timerError').hidden = true;
   render();
   $(timer.sun ? 'timerWhen' : 'timerTime').focus();
 }
+
+const showFade = () => { $('timerFade').parentElement.hidden = $('timerAction').value in FAN_TIMES; }; // only lights fade
 
 // The part of the form that goes with a clock time, or with the sun.
 let askTown = false, whenShown = '';
@@ -336,8 +342,8 @@ function buildLists() {
     el('span', { className: 'kind' }, deviceIcon(d)),
     el('div', { className: 'name' }, d.name, el('small', { data: { status: d.id } })),
     ...controls(`devices/${d.id}`, d.name), finer(`devices/${d.id}`, d.name))));
-  if (!data.devices.length) $('devices').append(el('div', { className: 'empty' }, el('p', { className: 'note', textContent: 'KB.Setup found no lights it can steer. It can search for lamps, learn a keyboard or mouse, and use OpenRGB for parts inside the PC.' }),
-    el('button', { type: 'button', className: 'small', textContent: 'Add lights', onclick: () => { setupPart = 'devices'; document.querySelector('[data-tab="setup"]').click(); } })));
+  if (!data.devices.length) $('devices').append(el('div', { className: 'empty' }, el('p', { className: 'note', textContent: 'KB.Setup can search your network for lamps, learn a keyboard or mouse, and use OpenRGB for parts inside the PC.' }),
+    el('button', { type: 'button', className: 'main', textContent: 'Add lights', onclick: () => { setupPart = 'devices'; document.querySelector('[data-tab="setup"]').click(); } })));
 
   const { lights, paired, error } = data.hue;
   const used = usedLamps();
@@ -616,15 +622,16 @@ function renderColour(state, accent) {
 
 const litColour = (look) => Color.hexToRgb(Color.USES_PALETTE.includes(look.effect) ? look.palette[0] : look.color);
 
-// The room's colour, made light enough to see on a dark page (at least 6:1), or dark enough on a light one.
-function readable(rgb, onLight = lightPage()) {
+// The room's colour, made light enough to see on a dark page (at least 6:1), or dark enough on a light one. `least` and `most` are how
+// light it has to be there, and may be here.
+function readable(rgb, onLight = lightPage(), least = 0.31, most = 0.155) {
   const light = (c) => c.reduce((sum, v, i) => sum + [0.2126, 0.7152, 0.0722][i] * ((v / 255) ** 2.2), 0);
   let c = rgb;
   if (onLight) {
-    for (let k = 0.1; light(c) > 0.155 && k <= 1; k += 0.05) c = Color.mix(rgb, [0, 0, 0], k);
+    for (let k = 0.1; light(c) > most && k <= 1; k += 0.05) c = Color.mix(rgb, [0, 0, 0], k);
     return c;
   }
-  for (let k = 0.1; light(c) < 0.31 && k <= 1; k += 0.05) c = Color.mix(rgb, [255, 255, 255], k);
+  for (let k = 0.1; light(c) < least && k <= 1; k += 0.05) c = Color.mix(rgb, [255, 255, 255], k);
   return c;
 }
 
@@ -635,7 +642,7 @@ function renderNow() {
   const on = lights.filter((l) => ownOf(l.ref).on !== false).length;
   const dark = !state.power || data.away || !on;
   $('nowName').textContent = !lights.length ? 'No lights yet' : dark ? 'Lights off' : allScenes().find((s) => s.id === state.scene)?.name || `${EFFECT_NAMES[state.effect]}`;
-  $('nowNote').textContent = !lights.length ? (data.hue.paired ? 'Tick the lamps you want here.' : 'Add them on the Setup page.') : dark ? `0 of ${lights.length} lights on` : `${on} of ${lights.length} lights on, at ${state.brightness}%`;
+  $('nowNote').textContent = !lights.length ? (data.hue.paired ? 'Tick the lamps you want here.' : 'Your desk lights up here when you add some.') : dark ? `0 of ${lights.length} lights on` : `${on} of ${lights.length} lights on, at ${state.brightness}%`;
 }
 
 /* ---- Fan ---- */
@@ -646,6 +653,13 @@ const FAN_CHOICES = {
   fanTimer: ['timer', [[0, 'None'], [1, 'Night'], [2, 'Party']]],
 };
 const percent = (manual) => `${Math.round((manual / 255) * 100)}%`;
+const FAN_SLIDERS = { fanManual: ['manual', percent], fanDampFrom: ['dampFrom', (v) => `${v}%`], fanCoolAt: ['target', (v) => degrees(v)] };
+// Kept in the fan, in seconds. One set to something else, with its remote control or the maker's app, is shown as it is.
+const FAN_LASTS = { fanNight: ['night', [4, 6, 8, 10, 12].map((h) => h * 3600)], fanParty: ['party', [1, 2, 4, 6, 8].map((h) => h * 3600)], fanAfter: ['after', [0, 600, 1800, 3600, 7200]] };
+function lasting(seconds) {
+  const all = Math.ceil(seconds / 60), h = Math.floor(all / 60), min = all % 60;
+  return [h && `${h} h`, (min || !h) && `${min} min`].filter(Boolean).join(' ');
+}
 
 function renderFan() {
   const { ip, error, status: s } = data.fan;
@@ -654,7 +668,12 @@ function renderFan() {
   $('fanNote').hidden = !!s;
   $('fanOn').hidden = !s;
   $('fanControls').hidden = !s?.on;
+  const kept = s?.on && data.fan.settings;
+  $('fanSettings').hidden = !kept;
+  $('fanCool').hidden = !s;
   $('fanFacts').replaceChildren(...(s ? [
+    ...(s.on && s.timer && s.left ? [[`${s.timer === 1 ? 'Night' : 'Party'} ends in`, lasting(s.left)]] : []),
+    ...(s.on && s.boost ? [['Speed', 'Faster for now, by itself']] : []),
     ['Humidity', `${s.humidity}%`], ['Filter', s.filter ? 'Needs cleaning or changing' : 'Fine'], ['Alarm', s.alarm ? 'Yes, check the fan' : 'None'],
   ] : []).map(([name, value]) => el('div', { className: 'row' }, el('span', { className: 'name' }, name), el('span', {}, value))));
   $('fanFilter').hidden = !s?.filter;
@@ -670,26 +689,71 @@ function renderFan() {
     [...$(id).children].forEach((b) => b.setAttribute('aria-pressed', b.dataset.value === String(s[key])));
   }
   $('fanManualField').hidden = s.speed !== 'manual';
-  if (!dragging && (document.activeElement !== $('fanManual') || !fanBusy)) showManual(s.manual);
+  showFanSlider('fanManual', s.manual);
+  renderCool(s);
+  if (!kept) return;
+  $('fanDamp').checked = kept.damp;
+  $('fanDampField').hidden = !kept.damp;
+  showFanSlider('fanDampFrom', kept.dampFrom);
+  for (const [id, [key, choices]] of Object.entries(FAN_LASTS)) {
+    const list = [...new Set([...choices, kept[key]])].sort((a, b) => a - b);
+    if ($(id).dataset.list !== String(list)) { $(id).dataset.list = list; $(id).replaceChildren(...list.map((v) => el('option', { value: v, textContent: v ? lasting(v) : 'Stop at once' }))); }
+    $(id).value = kept[key];
+  }
+  $('fanLastsNote').textContent = `Night ${lasting(kept.night)}, party ${lasting(kept.party)}`;
 }
 
-function showManual(value) {
-  $('fanManual').value = value;
-  $('fanManual').style.setProperty('--at', `${((value - 22) / 233) * 100}%`);
-  $('fanManualOut').textContent = percent(value);
+// The fan has no thermometer, so the setpoint goes by one in the room. They are looked for when the page opens.
+let thermometers = null, coolShown = false;
+function renderCool(s) {
+  const { on, target, from, room, error, busy } = data.cool, some = !!(from || thermometers?.length);
+  $('fanCoolNote').textContent = !some ? (thermometers ? 'The fan has no thermometer, so this needs one in the room: a Philips Hue motion sensor, an air conditioner on this page, or one in Home Assistant.' : 'Looking for a thermometer…')
+    : on && error ? `${error}.`
+    : on && !s.on ? 'Waits while the fan is off.'
+    : on && s.timer ? 'Waits for the timer to end.'
+    : on && room !== null ? `${degrees(Math.round(room * 10) / 10)} in the room now${busy ? ', so the fan runs faster' : ''}.`
+    : 'The fan runs faster while the room is warmer than this. It only helps when it is colder outside.';
+  $('fanCoolOn').checked = on;
+  $('fanCoolOn').disabled = !some;
+  $('fanCoolField').hidden = $('fanCoolWhere').hidden = !some;
+  showFanSlider('fanCoolAt', target);
+  const list = (thermometers || []).map(({ id, name, now }) => [id, `${name}, ${degrees(now)}`]);
+  if (from && !list.some(([id]) => id === from)) list.unshift([from, thermometers ? 'Does not answer' : 'Looking…']);
+  if ($('fanCoolFrom').dataset.list !== String(list)) { $('fanCoolFrom').dataset.list = list; $('fanCoolFrom').replaceChildren(...list.map(([value, textContent]) => el('option', { value, textContent }))); }
+  if (from) $('fanCoolFrom').value = from;
+}
+async function findThermometers() {
+  try { thermometers = await api('/api/thermometers'); render(); } catch { /* asked again the next time the page opens */ }
+}
+
+function showFanSlider(id, value, held) {
+  if (!held && (dragging || (document.activeElement === $(id) && fanBusy))) return;
+  const { min, max } = $(id);
+  $(id).value = value;
+  $(id).style.setProperty('--at', `${((value - min) / (max - min)) * 100}%`);
+  $(`${id}Out`).textContent = FAN_SLIDERS[id][1](value);
 }
 
 // The fan confirms each change, which takes up to a couple of seconds. Until then the choice is shown as made.
-async function changeFan(wish) {
+function changeFan(wish) {
   if (fanBusy) return;
+  Object.assign(Object.keys(wish)[0] in (data.fan.settings || {}) ? data.fan.settings : data.fan.status, wish, wish.manual && { speed: 'manual' });
+  tellFan('/api/fan', wish);
+}
+function changeCool(...wishes) {
+  if (fanBusy) return;
+  Object.assign(data.cool, ...wishes);
+  tellFan('/api/cool', ...wishes);
+}
+async function tellFan(path, ...wishes) {
   fanBusy = true;
-  Object.assign(data.fan.status, wish, wish.manual && { speed: 'manual' });
   render();
   $('fanError').hidden = true;
-  try { data.fan = (await api('/api/fan', wish)).fan; } catch (e) {
+  const take = ({ fan, cool }) => Object.assign(data, { fan, cool });
+  try { for (const wish of wishes) take(await api(path, wish)); } catch (e) {
     $('fanError').textContent = e.message;
     $('fanError').hidden = false;
-    await api('/api/state').then((fresh) => { data.fan = fresh.fan; }).catch(() => {});
+    await api('/api/state').then(take).catch(() => {});
   }
   fanBusy = false;
   render();
@@ -827,6 +891,9 @@ async function pollAir() {
     const held = airHeld;
     try { const list = await api('/api/air'); if (airHeld === held) takeAir(list); } catch { /* the page already says when KB.Setup is not running */ }
   }
+  const cool = !!data?.fan.ip && !document.hidden && shows('fan');
+  if (cool && !coolShown) findThermometers();
+  coolShown = cool;
   setTimeout(pollAir, 3000);
 }
 
@@ -937,8 +1004,7 @@ function renderSetup() {
   // The list waits while a name is typed: without the field, half a name would be saved.
   if (now !== setupShape && !(renaming && document.activeElement?.id === 'renameField') && shows('mine', 'add', 'parts')) {
     setupShape = now;
-    $('mine').replaceChildren(...(mine.length ? mine.map(deviceRow) : [el('div', { className: 'empty' }, el('p', { className: 'note' }, 'Nothing found yet. Search to find lamps and air conditioners.'),
-      el('button', { type: 'button', className: 'small', textContent: 'Search now', onclick: () => $('search').click() }))]));
+    $('mine').replaceChildren(...(mine.length ? mine.map(deviceRow) : [el('p', { className: 'note' }, 'Nothing here yet. What KB.Setup finds and what you add comes up here.')]));
     $('search').disabled = searching;
     $('searchText').textContent = searching ? 'Searching…' : found ? 'Search again' : 'Search my network';
     const fresh = (found || []).filter((f) => !has(f));
@@ -1242,6 +1308,7 @@ const KEY_WIDTHS = { Enter: 2, ShiftRight: 2, Space: 5 };
 const KEY_NAMES = { Escape: ['Esc', 'Escape'], Tab: ['\u21B9', 'Tab'], CapsLock: ['\u21EA', 'Caps Lock'], Enter: ['\u21B5', 'Enter'], ShiftLeft: ['\u21E7', 'Left Shift'], ShiftRight: ['\u21E7', 'Right Shift'],
   ControlLeft: ['Ctrl', 'Left Ctrl'], ControlRight: ['Ctrl', 'Right Ctrl'], AltLeft: ['Alt', 'Left Alt'], AltRight: ['Alt', 'Right Alt'], Space: ['Space', 'Space'],
   ArrowUp: ['\u2191', 'Up'], ArrowLeft: ['\u2190', 'Left'], ArrowDown: ['\u2193', 'Down'], ArrowRight: ['\u2192', 'Right'] };
+const opened = {}; // by mode: whether its list of programs to close is open
 const chosenKeys = {}; // by mode: whether its own keys are being chosen, also when they are the same as a set
 let keyLetters = null; // what the letters are called on this keyboard, as its language has them in other places
 navigator.keyboard?.getLayoutMap?.().then((map) => { keyLetters = map; gamesShape = ''; }).catch(() => {});
@@ -1312,6 +1379,9 @@ function keyRow(mode, keys) {
   return [row, board];
 }
 
+// A program that is not open has only the name of its file here.
+const called = (id) => { const name = id.replace(/[_-]?(x?64|32)$/i, '') || id; return name[0].toUpperCase() + name.slice(1); };
+
 // One mode: what happens to the lights, volumes and other programs.
 function buildMode(mode) {
   const want = { ...data.games.modes[mode], ...(ticksNext[`${mode}-close`] && { close: ticksNext[`${mode}-close`] }), ...(ticksNext[`${mode}-keys`] && { keys: ticksNext[`${mode}-keys`] }) };
@@ -1328,22 +1398,26 @@ function buildMode(mode) {
   if (!lights.some(([id]) => id === want.light)) lights.push([want.light, 'Deleted scene']);
   const speeds = [...new Set([...SPEEDS.filter((dpi) => dpi <= (mouse?.max ?? Infinity)), ...(want.dpi === 'keep' ? [] : [want.dpi])])].sort((a, b) => a - b);
   const open = library?.apps || [];
-  const programs = [...open, ...want.close.filter((id) => !open.some((a) => a.id === id)).map((id) => ({ id, name: id }))];
+  const programs = [...open, ...want.close.filter((id) => !open.some((a) => a.id === id)).map((id) => ({ id, name: called(id) }))];
   const size = (mb) => (mb >= 1000 ? `${+(mb / 1024).toFixed(1)} GB` : `${mb} MB`);
   const closing = el('div', { className: 'closing', role: 'group', aria: { label: `Programs to close in ${MODE_NAMES[mode]} mode` } }, ...programs.map((a) => {
     const box = el('input', { type: 'checkbox', id: `${mode}-close-${a.id}`, checked: want.close.includes(a.id), onchange: () => tick(mode, 'close', a.id, box.checked) });
     return el('label', {}, box, el('span', {}, a.name, ...(a.mb ? [' ', el('small', {}, size(a.mb))] : [])));
   }));
+  // Folded to one row that says what is chosen: the list is the same in both modes, and long. It is built again after each tick, and
+  // then it stays as it was, without unfolding once more.
+  const ticked = programs.filter((a) => want.close.includes(a.id)).map((a) => a.name);
+  const said = ticked.length > 3 ? `${ticked.slice(0, 2).join(', ')} and ${ticked.length - 2} more` : ticked.join(', ') || 'None';
+  const fold = el('details', { className: 'fold still', open: !!opened[mode], ontoggle: () => { opened[mode] = fold.open; } },
+    el('summary', { id: `${mode}-closing`, onclick: () => fold.classList.remove('still') }, 'Programs to close', el('small', {}, said)),
+    closing, el('p', { className: 'note' }, programs.length ? 'A program that is playing sound stays open. If a video is playing in a browser, only its window stays. Nothing is opened again afterwards.' : 'Open the programs you want closed, then come back here to pick them.'));
   $(`mode-${mode}`).replaceChildren(
     el('div', { className: 'head' }, el('h2', {}, MODE_NAMES[mode]), el('button', { type: 'button', className: 'small', textContent: 'Turn on now', data: { start: mode },
       aria: { label: `Turn on ${MODE_NAMES[mode]} mode now` }, onclick: () => switchMode('/api/games/start', { mode }) })),
     el('p', { className: 'note' }, MODE_NOTES[mode]),
     el('div', { className: 'list' }, ...(allLights().length ? [row('light', 'Lights', lights)] : []), row('media', 'Music and browsers', VOLUMES, 'Spotify, Apple Music, YouTube and others'), row('voice', 'Calls', VOLUMES, 'Discord, Teams, TeamSpeak and others'),
       ...(mouseHere() ? [row('dpi', 'Mouse', [['keep', 'Leave as it is'], ...speeds.map((dpi) => [dpi, `${dpi} DPI`])], 'How fast it moves')] : []),
-      ...(litKeys() ? keyRow(mode, want.keys) : [])),
-    el('h3', {}, 'Close these programs when a game starts'),
-    closing,
-    el('p', { className: 'note' }, programs.length ? 'A program that is playing sound stays open. If a video is playing in a browser, only its window stays. Nothing is opened again afterwards.' : 'Open the programs you want closed, then come back here to pick them.'),
+      ...(litKeys() ? keyRow(mode, want.keys) : []), fold),
   );
 }
 
@@ -1414,8 +1488,11 @@ const DEMO_SCREEN = [[139, 163, 199], [125, 158, 172], [90, 150, 120], [76, 140,
 const DEMO_MOVIE = [[40, 60, 120], [90, 60, 130], [220, 110, 70], [255, 160, 80], [160, 80, 90], [50, 50, 110]];
 const demoLive = (t) => ({ level: Math.abs(Math.sin(t * 4)) ** 3, screen: DEMO_SCREEN, movie: DEMO_MOVIE });
 
-// The dot and the slider of each light in the lists have the colour it shows right now, not the one chosen for it.
+// The dot and the slider of each light in the lists have the colour it shows right now, not the one chosen for it. The dot has it as it
+// is. In the slider it is as strong as it can be, and lifted or darkened until it can be told from what is not filled.
 function paintList(at, lit, calm) {
+  const onLight = lightPage();
+  const across = (colors) => { const list = colors.map((c) => `rgb(${c.join()})`); return `linear-gradient(to right, ${[...list, list.at(-1)].join()})`; };
   for (const dot of document.querySelectorAll('[data-follows]')) {
     const ref = dot.dataset.follows;
     const [kind, id] = ref.split('/');
@@ -1425,12 +1502,13 @@ function paintList(at, lit, calm) {
     const few = spots.length > 5 ? [0, 1, 2, 3, 4].map((n) => spots[Math.round(n * (spots.length - 1) / 4)]) : spots;
     const white = kind === 'hue' && data.hue.lights.find((l) => l.id === id)?.color === false;   // only its strength follows
     const seen = (rgb) => (white ? Color.scale([255, 214, 170], Math.max(...rgb) / 255) : rgb);
-    const colors = few.map((spot) => `rgb(${seen(at(own, spot, kind === 'hue' ? calm : live, ref)).join()})`);
-    const shown = colors.length ? `linear-gradient(to right, ${[...colors, colors.at(-1)].join()})` : 'linear-gradient(#0008, #0008)';
-    if (dot.dataset.shown === shown) continue;
-    dot.dataset.shown = shown;
+    const colors = few.map((spot) => seen(at(own, spot, kind === 'hue' ? calm : live, ref)));
+    const shown = colors.length ? across(colors) : 'linear-gradient(#0008, #0008)';
+    if (dot.dataset.shown === `${onLight} ${shown}`) continue;
+    dot.dataset.shown = `${onLight} ${shown}`;
     const row = dot.closest('.row');
     row.style.setProperty('--shown', shown);
+    row.style.setProperty('--level', colors.length ? across(colors.map((c) => readable(Color.scale(c, 255 / Math.max(...c, 1)), onLight, 0.26, 0.18))) : 'linear-gradient(var(--calm), var(--calm))');
     row.classList.toggle('dark', !colors.length);
   }
 }
@@ -1560,7 +1638,7 @@ async function poll() {
   try {
     const fresh = await api('/api/state');
     if (stopped) return;
-    if (fanBusy || dragging) fresh.fan = data.fan; // the fan is still taking in a change
+    if (fanBusy || dragging) ({ fan: fresh.fan, cool: fresh.cool } = data); // the fan is still taking in a change
     if (arranging || viewBusy) fresh.view = data.view;
     if (!sending && !gameBusy) {
       const first = !data;
@@ -1633,6 +1711,7 @@ $('away').onchange = (e) => change({ away: +e.target.value });
 $('keys').onchange = (e) => change({ keys: e.target.checked });
 for (const [value, textContent] of SHIFTS) $('timerShift').append(el('option', { value, textContent }));
 $('timerWhen').onchange = showWhen;
+$('timerAction').onchange = showFade;
 $('townFind').onclick = findTown;
 $('townName').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); findTown(); } };
 $('timerNew').onclick = () => editTimer(null);
@@ -1650,7 +1729,7 @@ $('timerForm').onsubmit = (e) => {
   if (!days.length) return;
   const sun = $('timerWhen').value;
   if (sun && !data.sun.place) { say('timerError', 'Find your town first.'); $('townName').focus(); return; }
-  const saved = { id: timer.id, enabled: timer.enabled, time: $('timerTime').value || '07:00', days, action: $('timerAction').value, fade: +$('timerFade').value, ...(sun && { sun, shift: +$('timerShift').value }) };
+  const saved = { id: timer.id, enabled: timer.enabled, time: $('timerTime').value || '07:00', days, action: $('timerAction').value, fade: $('timerAction').value in FAN_TIMES ? 0 : +$('timerFade').value, ...(sun && { sun, shift: +$('timerShift').value }) };
   timer = null;
   change({ schedule: [...data.state.schedule.filter((s) => s.id !== saved.id), saved] });
 };
@@ -1702,7 +1781,7 @@ addEventListener('keydown', (e) => {
 
 // The settings in a card that show, by the words beside them. Your games have a search of their own.
 const wordsOf = (node) => [...node.childNodes].filter((n) => n.nodeType === 3).map((n) => n.data).join(' ').replace(/\s+/g, ' ').trim();
-const settingsIn = (item) => [...item.querySelectorAll('.name, h3, summary, label')].filter((node) => {
+const settingsIn = (item) => [...item.querySelectorAll('.name, .caption, h3, summary, label')].filter((node) => {
   for (let n = node; n !== item; n = n.parentElement) if (n.hidden || n.id === 'library') return false;
   return wordsOf(node);
 });
@@ -1725,7 +1804,7 @@ function openFinder() {
     if (pageOf(item) === 'setup') setupPart = PART_OF[id] || 'devices';
     document.querySelector(`[data-tab="${pageOf(item)}"]`).click();
     requestAnimationFrame(() => {
-      const name = setting && settingsIn(item).find((n) => wordsOf(n) === setting), row = name?.closest('.row') || name;
+      const name = setting && settingsIn(item).find((n) => wordsOf(n) === setting), row = name?.closest('.row, .choice') || name;
       for (let n = name?.parentElement; n && n !== item; n = n.parentElement) if (n.tagName === 'DETAILS') n.open = true;
       (row || item).scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
       const to = name?.control || (name?.tagName === 'SUMMARY' ? name : row?.querySelector('input, select, button'));
@@ -1740,6 +1819,9 @@ function openFinder() {
   box.showModal();
   field.focus();
 }
+
+$('find').onclick = openFinder;
+$('mapOpen').ontoggle = () => render(); // the map is measured, which it cannot be while folded
 
 document.querySelector('.tabs').onkeydown = (e) => {
   const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
@@ -1780,9 +1862,15 @@ for (const [id, [key, choices]] of Object.entries(FAN_CHOICES)) {
 }
 $('fanFilter').onclick = () => changeFan({ filter: false });
 $('fanOn').onchange = (e) => changeFan({ on: e.target.checked });
-$('fanManual').oninput = (e) => { dragging = true; showManual(+e.target.value); };
-$('fanManual').onchange = (e) => { dragging = false; changeFan({ manual: +e.target.value }); };
-for (const end of ['pointerup', 'pointercancel', 'blur']) $('fanManual').addEventListener(end, () => { dragging = false; }); // let go where it was: then no change comes
+$('fanCoolOn').onchange = (e) => (data.cool.from || !e.target.checked ? changeCool({ on: e.target.checked }) : changeCool({ from: $('fanCoolFrom').value }, { on: true }));
+$('fanCoolFrom').onchange = (e) => changeCool({ from: e.target.value });
+$('fanDamp').onchange = (e) => changeFan({ damp: e.target.checked });
+for (const [id, [key]] of Object.entries(FAN_LASTS)) $(id).onchange = (e) => changeFan({ [key]: +e.target.value });
+for (const [id, [key]] of Object.entries(FAN_SLIDERS)) {
+  $(id).oninput = (e) => { dragging = true; showFanSlider(id, +e.target.value, true); };
+  $(id).onchange = (e) => { dragging = false; (id === 'fanCoolAt' ? changeCool : changeFan)({ [key]: +e.target.value }); };
+  for (const end of ['pointerup', 'pointercancel', 'blur']) $(id).addEventListener(end, () => { dragging = false; }); // let go where it was: then no change comes
+}
 $('search').onclick = async () => {
   searching = true;
   say('addError', '');

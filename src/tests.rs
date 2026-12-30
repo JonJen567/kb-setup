@@ -434,6 +434,51 @@ fn fan_changes_are_sent_once_and_confirmed() {
     assert!(f.set(&json!({ "speed": 3 })).is_err()); // this fan ignores it
 }
 
+/// The settings page of the maker's guide, with its own example, and a change to it that a made-up fan keeps.
+#[test]
+fn fan_settings_are_read_and_changed() {
+    let page = |from: u8, damp: u8, night: &[u8]| [b"master".as_slice(), &[11, from, 21, damp, 22, 1, 23, 1, 15], night, &[16, 0, 0x38, 0x40, 17, 0, 7, 8, 25, 50]].concat();
+    assert_eq!(fan::parse_settings(&page(70, 1, &[0, 0x70, 0x80])).unwrap(), json!({ "damp": true, "dampFrom": 70, "night": 8 * 3600, "party": 4 * 3600, "after": 1800 }));
+    assert!(fan::parse_settings(b"master\x03\x01").is_err());
+    assert_eq!(fan::packet(15, 28800), b"mobile\x0f\x00\x70\x80\r\n");
+
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    util::spawn(move || {
+        let (mut from, mut damp, mut night, mut buf) = (70, 1, [0, 0x70, 0x80], [0u8; 64]);
+        loop {
+            let (_, who) = socket.recv_from(&mut buf).unwrap();
+            match buf[6] {
+                1 => { socket.send_to(b"master\x03\x01\x09\x01\x0e\x00\x0e\x10\x14\x01", who).unwrap(); }
+                2 => { socket.send_to(&page(from, damp, &night), who).unwrap(); }
+                11 => from = buf[7],
+                15 => night.copy_from_slice(&buf[7..10]),
+                21 => damp = 1 - damp,
+                _ => {}
+            }
+        }
+    });
+    let f = fan::Fan::new("", port);
+    f.connect("127.0.0.1").unwrap();
+    assert_eq!((&f.snapshot()["settings"]["dampFrom"], &f.snapshot()["status"]["left"], &f.snapshot()["status"]["boost"]), (&json!(70), &json!(3600), &json!(true)));
+    for wish in [json!({ "dampFrom": 55 }), json!({ "damp": false }), json!({ "damp": false }), json!({ "night": 6 * 3600 })] { f.set(&wish).unwrap(); }
+    let s = &f.snapshot()["settings"];
+    assert_eq!((&s["dampFrom"], &s["damp"], &s["night"]), (&json!(55), &json!(false), &json!(21600)));
+    assert!(f.set(&json!({ "party": 3600 })).is_err()); // this fan ignores it
+    f.forget();
+    assert!(f.snapshot()["settings"].is_null());
+}
+
+#[test]
+fn the_schedule_can_ask_the_fan() {
+    assert_eq!(fan::scheduled("fan-night").unwrap(), [json!({ "on": true }), json!({ "timer": 1 })]);
+    assert!(["on", "off", "s1"].iter().all(|a| fan::scheduled(a).is_none()));
+    // What the page can choose is what the fan understands, and what the settings on disk may hold.
+    for action in ["fan-on", "fan-off", "fan-night", "fan-party"] {
+        assert!(fan::scheduled(action).unwrap().iter().all(|w| fan::command(w).is_ok()) && state::is_id_text(action));
+    }
+}
+
 #[test]
 fn games_and_sound() {
     let g = &CASES["games"];
@@ -749,6 +794,32 @@ fn a_program_without_a_name_is_no_trouble() {
     let files: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path().display().to_string()).filter(|f| f.ends_with(".exe")).collect();
     let named = files.iter().filter(|f| crate::win::description(f).is_some_and(|name| !name.contains('\0'))).count();
     assert!(named > 100 && named < files.len(), "{named} of {}", files.len());
+}
+
+/// Lists show what people call a program, not what its file is called.
+#[test]
+fn programs_have_names_that_can_be_read() {
+    let name = |file: &str, description: &str, product: &str| crate::util::program_name(&format!("C:\\Programs\\{file}"), Some(description), Some(product));
+    for (file, description, product, wanted) in [
+        ("editor.exe", "Photo Editor", "Photo Suite", "Photo Editor"),
+        ("BlockStudioBeta.exe", "BlockStudio", "Block Studio", "Block Studio"),   // the same words, written better
+        ("Chatter.exe", "ChatterApp", "Something Else", "ChatterApp"),
+        ("Player.exe", "Player.exe", "", "Player"),
+        ("scenery32.exe", "", "Scenery Engine", "Scenery Engine"),
+        ("SearchHost.exe", "", "Microsoft® Windows® Operating System", "Search Host"),
+        ("Feed.exe", " ", "Maker\\Feed", "Feed"),
+        ("StardustValley64.exe", "", "", "Stardust Valley"),
+        ("game_x64.exe", "", "", "Game"),
+        ("deep_forest.exe", "", "", "Deep forest"),
+        ("tModMaker.exe", "", "", "TModMaker"),   // one word, whatever it looks like
+        ("x64.exe", "", "", "X64"),
+        ("7z.exe", "", "", "7z"),
+        ("2064.exe", "", "", "2064"),
+        ("寝室.exe", "", "", "寝室"),
+        ("editor.exe", "A description that goes on for much longer than a name does", "Editor Pro", "Editor Pro"),
+    ] { assert_eq!(name(file, description, product), wanted, "{file}"); }
+    assert_eq!(crate::util::program_name("C:\\a\\notes.exe", None, None), "Notes");
+    assert_eq!(crate::util::program_name("", None, None), "");
 }
 
 #[test]

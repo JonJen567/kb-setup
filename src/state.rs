@@ -117,7 +117,7 @@ fn schedule_rule(key: &str, v: &Value) -> Option<bool> {
         b.len() == 5 && b[2] == b':' && [0, 1, 3, 4].iter().all(|&i| b[i].is_ascii_digit()) && &s[..2] < "24" && &s[3..] < "60"
     };
     Some(match key {
-        "id" | "action" => is_id(v), // action: 'off', 'on' or a scene id
+        "id" | "action" => is_id(v), // action: 'off', 'on', a scene id, or one of fan::scheduled
         "enabled" => v.is_boolean(),
         "time" => v.as_str().is_some_and(is_time),
         "days" => list_of(v, 1, 7, |d| is_whole(d, 0, 6)),

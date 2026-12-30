@@ -1,5 +1,5 @@
 //! What the app asks Windows: open programs and their windows, a tiny copy of the screen, idle time, icons, the clock.
-use crate::util::{base64, file_name, lock, stem, wide};
+use crate::util::{base64, file_name, lock, program_name, stem, wide};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -554,13 +554,16 @@ pub fn says(file: &str, what: &str) -> Option<String> {
     }
 }
 
+/// What people call the program in this file.
+pub fn program(file: &str) -> String { program_name(file, description(file).as_deref(), says(file, "ProductName").as_deref()) }
+
 /// The same, read from the file again only when that has changed: a page asks for the same programs each time.
-fn known_description(file: &str) -> Option<String> {
-    static KEPT: Mutex<BTreeMap<String, (SystemTime, Option<String>)>> = Mutex::new(BTreeMap::new());
-    let Some(time) = std::fs::metadata(file).ok().and_then(|m| m.modified().ok()) else { return description(file) };
+fn known_name(file: &str) -> String {
+    static KEPT: Mutex<BTreeMap<String, (SystemTime, String)>> = Mutex::new(BTreeMap::new());
+    let Some(time) = std::fs::metadata(file).ok().and_then(|m| m.modified().ok()) else { return program(file) };
     let mut kept = lock(&KEPT);
     if let Some((_, name)) = kept.get(file).filter(|(t, _)| *t == time) { return name.clone(); }
-    let name = description(file);
+    let name = program(file);
     if kept.len() > 500 { kept.clear(); }
     kept.insert(file.into(), (time, name.clone()));
     name
@@ -570,7 +573,7 @@ fn known_description(file: &str) -> Option<String> {
 pub fn apps() -> Vec<(String, String, u64)> {
     let mut seen = HashSet::new();
     let mut found: Vec<(String, String, u64)> = windows().into_iter().filter(|(_, file)| seen.insert(stem(file).to_lowercase()))
-        .map(|(_, file)| (stem(&file).to_string(), known_description(&file).unwrap_or_else(|| stem(&file).to_string()), 0)).collect();
+        .map(|(_, file)| (stem(&file).to_string(), known_name(&file), 0)).collect();
     // Only the numbers of all that runs: the list that `running_programs` reads costs several times as much.
     let (mut ids, mut size) = (vec![0u32; 4096], 0u32);
     if !unsafe { K32EnumProcesses(ids.as_mut_ptr(), ids.len() as u32 * 4, &mut size) }.as_bool() { size = 0; }

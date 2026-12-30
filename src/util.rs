@@ -69,6 +69,34 @@ pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
 /// The file name of a Windows path, and the same without its ending.
 pub fn file_name(path: &str) -> &str { path.rsplit('\\').next().unwrap_or(path) }
 pub fn stem(path: &str) -> &str { let n = file_name(path); n.rsplit_once('.').map_or(n, |(s, _)| s) }
+/// What to call a program: its description, or the product it belongs to when that is written better ("Block Studio" for
+/// "BlockStudio") or is all there is. A program that says nothing gets its file name, made easier to read.
+pub fn program_name(file: &str, description: Option<&str>, product: Option<&str>) -> String {
+    let short = |t: &&str| !t.is_empty() && t.encode_utf16().count() <= 40;
+    let joined = |t: &str| t.replace(' ', "").to_lowercase();
+    let description = description.map(str::trim).map(|d| d.strip_suffix(".exe").unwrap_or(d)).filter(short);
+    let product = product.map(str::trim).filter(short).filter(|p| !p.contains(['\\', '®'])); // parts of Windows all belong to the same product
+    match (description, product) {
+        (Some(d), Some(p)) if !d.contains(' ') && joined(d) == joined(p) => p.into(),
+        (Some(name), _) | (None, Some(name)) => name.into(),
+        _ => from_file_name(stem(file)),
+    }
+}
+/// "StardustValley64" as "Stardust Valley". Names that only look like several words, such as "tModMaker", stay in one piece.
+fn from_file_name(stem: &str) -> String {
+    let bare = ["32", "64"].iter().find_map(|end| stem.strip_suffix(end)).map(|s| s.trim_end_matches(['x', '_', '-', ' ']))
+        .filter(|s| s.chars().count() > 2 && s.ends_with(char::is_alphabetic)).unwrap_or(stem);
+    let mut words = vec![String::new()];
+    let mut before = ' ';
+    for c in bare.chars() {
+        if before.is_lowercase() && c.is_uppercase() || c == '_' { words.push(String::new()); }
+        if c != '_' { words.last_mut().unwrap().push(c); }
+        before = c;
+    }
+    let name = if words.iter().all(|w| w.chars().count() > 2) { words.join(" ") } else { bare.into() };
+    let mut rest = name.chars();
+    rest.next().map(|first| first.to_uppercase().chain(rest).collect()).unwrap_or_default()
+}
 /// Waits for a message from this address that `read` can use, at most so long. Others are passed over.
 pub fn hear<T>(socket: &UdpSocket, ip: &str, ms: u64, mut read: impl FnMut(&[u8]) -> Option<T>) -> Res<Option<T>> {
     let (until, mut buf) = (ticks() + ms, [0u8; 4096]);

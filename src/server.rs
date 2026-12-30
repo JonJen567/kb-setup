@@ -155,6 +155,7 @@ fn look_up(path: &str) -> Option<Value> {
         "/api/media?playing" => { a.media.spotify.read_soon(); json!({ "levels": a.media.levels_json() }) } // answers with what is known; the next look has the newer volume
         "/api/sound" => a.media.sound.read(),
         "/api/air" => a.air.read(),
+        "/api/thermometers" => crate::cool::thermometers(),
         "/api/report" => json!({ "text": a.report() }),
         "/api/storage" => a.storage.read(),
         "/api/home" => crate::app::home_things().unwrap_or_else(|e| json!({ "error": e })),
@@ -210,6 +211,7 @@ fn act(path: &str, body: &Value) -> Option<Res<Option<Value>>> {
         "/api/sound" => done(a.media.sound.set(body)),
         "/api/mic" => done(a.mic.press()),
         "/api/fan" => done(a.fan.set(body)),
+        "/api/cool" => done(a.cool.set(body).map(|()| save())),
         "/api/storage/look" => a.storage.look().map(|()| Some(a.storage.read())),
         "/api/storage/bin" => a.storage.bin(&body["ids"]).map(|()| Some(a.storage.read())),
         "/api/storage/empty" => a.storage.empty().map(|()| Some(a.storage.read())),

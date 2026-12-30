@@ -15,6 +15,7 @@
 
 <aside class="side">
   <h1><img class="name" src="logo.svg#svgView(viewBox(21,16,400,96))" width="158" height="38" alt="KB.Setup"><img class="name light" src="logo-light.svg#svgView(viewBox(21,16,400,96))" width="158" height="38" alt=""><img class="badge" src="icon.svg" width="40" height="40" alt="KB.Setup"></h1>
+  <button type="button" class="arrange find" id="find" title="Ctrl+F"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg><span>Find a setting</span></button>
   <div class="tabs" role="tablist" aria-orientation="vertical" aria-label="What to control">
     <button type="button" role="tab" id="tabOwn" data-tab="own" aria-controls="ownPage" hidden><svg class="i" aria-hidden="true"><use href="#i-star"/></svg><span>My page</span></button>
     <button type="button" role="tab" id="tabLights" data-tab="lights" aria-controls="lightsPage"><svg class="i" aria-hidden="true"><use href="#i-bulb"/></svg><span>Lights</span></button>
@@ -116,6 +117,7 @@
     <section class="panel" id="mapPanel" data-card="map" data-name="Light map">
       <div class="head"><h2>Light map</h2><button type="button" class="small" id="mapReset">Put all back</button></div>
       <p class="note" id="mapNote"></p>
+      <details id="mapOpen"><summary>Show the map</summary>
       <div class="choose" id="mapView" role="group" aria-label="What to show"></div>
       <div class="map" id="map"><canvas id="mapField" width="32" height="16" aria-hidden="true"></canvas><svg id="mapRoom" viewBox="-75 -20 250 140" aria-hidden="true"></svg>
         <span class="edge">Far side</span><div class="floor" id="mapFloor"></div><span class="edge" id="mapNear">Where you sit</span></div>
@@ -132,37 +134,7 @@
       <p class="note" id="mapHint">Choose a light to turn it or make it blink.</p>
       <div class="choice" role="group" aria-label="Effects move"><span class="caption">Effects move</span><div class="choose" id="flow"></div></div>
       <p class="note" id="flowNote">For Wave, Blend and Music. Screen and Movie go left to right: lights beside you take the nearest edge of the screen, those behind you a mix of all of it.</p>
-    </section>
-
-    <section class="panel" data-card="schedule" data-name="Schedule">
-      <div class="head"><h2>Schedule</h2><button type="button" class="small" id="timerNew">Add a time</button></div>
-      <div id="timers" class="list"></div>
-      <form id="timerForm" data-back="timerNew" hidden>
-        <div class="pair">
-          <label class="caption">When<select id="timerWhen" class="text"><option value="">At a time</option><option value="up">Sunrise</option><option value="down">Sunset</option></select></label>
-          <label class="caption" id="timerTimeField">Time<input type="time" id="timerTime" class="text" required></label>
-          <label class="caption" id="timerShiftField">Earlier or later<select id="timerShift" class="text"></select></label>
-          <label class="caption">What happens<select id="timerAction" class="text"></select></label>
-          <label class="caption">Fade<select id="timerFade" class="text"></select></label>
-        </div>
-        <div id="timerTown"><p class="note" id="townNote"></p><div class="pair" id="townForm"><label class="caption">Your town<input type="text" id="townName" class="text" maxlength="80" autocomplete="off"></label><button type="button" id="townFind">Find</button></div></div>
-        <div class="days" id="timerDays" role="group" aria-label="Days"></div>
-        <p class="error" id="timerError" role="alert" hidden></p>
-        <div class="actions">
-          <button class="main">Save time</button>
-          <button type="button" id="timerCancel">Cancel</button>
-          <button type="button" id="timerDelete" class="delete">Delete time</button>
-        </div>
-      </form>
-      <div class="list after">
-        <div class="row"><label class="name" for="away">Turn the lights off when the PC is unused
-          <small>Keyboard or mouse turns them on again. A controller doesn’t count, but the lights stay on during a game mode, and during a film when its player keeps the screen on.</small></label>
-          <select id="away" class="text"></select></div>
-        <div class="row"><label class="name" for="keys">Keyboard shortcuts
-          <small><kbd>Ctrl</kbd> <kbd>Alt</kbd> with <kbd>End</kbd> on or off, <kbd>Page Up</kbd> brighter, <kbd>Page Down</kbd> dimmer, <kbd>Home</kbd> next scene</small></label>
-          <input type="checkbox" class="switch" id="keys"></div>
-      </div>
-      <p class="error" id="helperError" role="alert" hidden></p>
+      </details>
     </section>
     </div>
 
@@ -174,6 +146,36 @@
         <p class="error" id="hueError" role="alert" hidden></p>
       </section>
       <button type="button" class="goto" data-goto="setup" data-card="more" data-name="Add more lights"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><span>Add more lights</span></button>
+      <section class="panel" data-card="schedule" data-name="Schedule">
+        <div class="head"><h2>Schedule</h2><button type="button" class="small" id="timerNew">Add a time</button></div>
+        <div id="timers" class="list"></div>
+        <form id="timerForm" data-back="timerNew" hidden>
+          <div class="pair">
+            <label class="caption">When<select id="timerWhen" class="text"><option value="">At a time</option><option value="up">Sunrise</option><option value="down">Sunset</option></select></label>
+            <label class="caption" id="timerTimeField">Time<input type="time" id="timerTime" class="text" required></label>
+            <label class="caption" id="timerShiftField">Earlier or later<select id="timerShift" class="text"></select></label>
+            <label class="caption">What happens<select id="timerAction" class="text"></select></label>
+            <label class="caption">Fade<select id="timerFade" class="text"></select></label>
+          </div>
+          <div id="timerTown"><p class="note" id="townNote"></p><div class="pair" id="townForm"><label class="caption">Your town<input type="text" id="townName" class="text" maxlength="80" autocomplete="off"></label><button type="button" id="townFind">Find</button></div></div>
+          <div class="days" id="timerDays" role="group" aria-label="Days"></div>
+          <p class="error" id="timerError" role="alert" hidden></p>
+          <div class="actions">
+            <button class="main">Save time</button>
+            <button type="button" id="timerCancel">Cancel</button>
+            <button type="button" id="timerDelete" class="delete">Delete time</button>
+          </div>
+        </form>
+        <div class="list after">
+          <div class="row"><label class="name" for="away">Turn the lights off when the PC is unused
+            <small>The keyboard or mouse turns them on again. They stay on during a game mode or a film.</small></label>
+            <select id="away" class="text"></select></div>
+          <div class="row"><label class="name" for="keys">Keyboard shortcuts
+            <small><kbd>Ctrl</kbd> <kbd>Alt</kbd> with <kbd>End</kbd> on or off, <kbd>Page Up</kbd> brighter, <kbd>Page Down</kbd> dimmer, <kbd>Home</kbd> next scene</small></label>
+            <input type="checkbox" class="switch" id="keys"></div>
+        </div>
+        <p class="error" id="helperError" role="alert" hidden></p>
+      </section>
     </div>
   </div>
 
@@ -190,6 +192,21 @@
             <input type="range" id="fanManual" min="22" max="255"></div>
           <div class="choice" role="group" aria-label="Airflow"><span class="caption">Airflow</span><div class="choose" id="fanMode"></div></div>
           <div class="choice" role="group" aria-label="Timer"><span class="caption">Timer</span><div class="choose" id="fanTimer"></div></div>
+        </div>
+        <div class="list after" id="fanCool">
+          <div class="row"><label class="name" for="fanCoolOn">Temperature setpoint<small id="fanCoolNote"></small></label><input type="checkbox" class="switch" id="fanCoolOn"></div>
+          <div class="row" id="fanCoolField"><div class="slider"><label for="fanCoolAt">Room at most</label><output id="fanCoolAtOut"></output>
+            <input type="range" id="fanCoolAt" min="16" max="28" step="0.5"></div></div>
+          <div class="row" id="fanCoolWhere"><label class="name" for="fanCoolFrom">Thermometer</label><select id="fanCoolFrom" class="text"></select></div>
+        </div>
+        <div class="list after" id="fanSettings">
+          <div class="row"><label class="name" for="fanDamp">Speed up in damp air<small>The fan keeps this itself, so it works when the PC is off too.</small></label><input type="checkbox" class="switch" id="fanDamp"></div>
+          <div class="row" id="fanDampField"><div class="slider"><label for="fanDampFrom">When humidity reaches</label><output id="fanDampFromOut"></output>
+            <input type="range" id="fanDampFrom" min="40" max="80"></div></div>
+          <details class="fold" id="fanLasts"><summary>How long<small id="fanLastsNote"></small></summary>
+            <div class="pair"><label class="caption">Night<select id="fanNight" class="text"></select></label>
+              <label class="caption">Party<select id="fanParty" class="text"></select></label>
+              <label class="caption">After damp air<select id="fanAfter" class="text"></select></label></div></details>
         </div>
         <div id="fanFacts" class="list facts"></div>
         <button type="button" id="fanFilter" hidden>Reset filter reminder</button>
@@ -388,7 +405,7 @@
         <p class="note" id="rgbNow"></p>
         <div class="row" id="rgbParts" hidden><label class="name" for="rgbApart">Each fan and strip on its own<small>Off makes one light of everything on the same controller</small></label><input type="checkbox" class="switch" id="rgbApart"></div>
         <div id="rgbSizes" hidden><h3>Strips and fans you plugged in yourself</h3><p class="note">They cannot tell how many lights they have, so say it here. Their box often says it. If not, start low and go up until the last one lights.</p><div id="rgbConnectors"></div></div>
-        <p class="note">OpenRGB is a free program for most keyboards, mice, fans and strips. For memory, graphics cards and many motherboards, start it yourself as administrator. Close iCUE, Synapse, G HUB, Armoury Crate and NGENUITY first: only one program can control the lights at a time.</p>
+        <p class="note">OpenRGB is a free program for most keyboards, mice, fans and strips. Close iCUE, Synapse, G HUB, Armoury Crate and NGENUITY first: only one program can control the lights at a time.</p>
         <p class="error" id="rgbError" role="alert" hidden></p>
       </section>
       <section class="panel" data-card="help" data-name="Help"><h2>Help</h2>

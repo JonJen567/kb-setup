@@ -4,6 +4,7 @@ use crate::again;
 use crate::air::{self, Air};
 use crate::devices::{self, Controller, Keyboard, Mouse, Mousepad, PcLogo};
 use crate::engine::Engine;
+use crate::cool::Cool;
 use crate::fan::Fan;
 use crate::games::{Games, Room};
 use crate::home::{self, Home};
@@ -35,6 +36,7 @@ pub struct App {
     pub mouse: Arc<Mouse>,
     pub hue: Hue,
     pub fan: Fan,
+    pub cool: Cool,
     pub air: Air,
     pub home: Arc<Home>,
     lamps: Mutex<Vec<Value>>, // lights on the network that were added
@@ -103,6 +105,7 @@ pub fn save_now() {
     a.save_at.store(0, Ordering::Relaxed);
     config["hue"] = lock(&a.hue.bridge).clone();
     config["fan"] = json!({ "ip": *lock(&a.fan.ip) });
+    config["cool"] = a.cool.saved();
     config["lamps"] = json!(*lock(&a.lamps));
     config["air"] = json!(*lock(&a.air.units));
     config["home"] = lock(&a.home.place).clone();
@@ -252,7 +255,7 @@ pub fn remove(id: &str) -> Res<()> {
     let a = app();
     match id {
         "hue" => a.hue.forget(),
-        "blauberg" => a.fan.forget(),
+        "blauberg" => { a.fan.forget(); a.cool.forget(); }
         "home" => {
             let ids: Vec<String> = lock(&a.lamps).iter().chain(lock(&a.air.units).iter()).filter(|s| s["brand"] == "ha").filter_map(|s| s["id"].as_str().map(str::to_string)).collect();
             for id in ids { remove(&id)?; }
@@ -415,6 +418,7 @@ impl App {
             "screens": self.live.screens(),
             "sun": crate::sun::snapshot(&lock(&self.place)),
             "fan": self.fan.snapshot(),
+            "cool": self.cool.snapshot(),
             "mic": self.mic.snapshot(self.live.mic_taken.load(Ordering::Relaxed)),
             "games": self.games.snapshot(),
             "spotify": self.media.spotify.snapshot(),
@@ -453,6 +457,11 @@ impl App {
     fn run_scheduled(&self, entry: &Value) -> Res<()> {
         let was_on = self.engine.with_state(|s| s["power"] == true);
         let (action, fade) = (entry["action"].as_str().unwrap_or(""), entry["fade"].as_i64().unwrap_or(0));
+        if let Some(wishes) = fan::scheduled(action) {
+            // On its own thread, as the fan can take some seconds to answer and the lights go on meanwhile.
+            spawn(move || for wish in wishes { if let Err(e) = app().fan.set(&wish) { eprintln!("Schedule: {e}"); break; } });
+            return Ok(());
+        }
         if action == "off" {
             if fade > 0 && was_on { self.engine.start_ramp(false, fade); } else { set_power(false); }
             return Ok(());
@@ -532,6 +541,7 @@ pub fn serve(root: PathBuf, port: u16, with_devices: bool) -> Res<()> {
         live, engine, mouse,
         hue: Hue::new(bridge),
         fan: Fan::new(config["fan"]["ip"].as_str().unwrap_or(""), fan::PORT),
+        cool: Cool::new(&config["cool"]),
         openrgb: OpenRgb::new(Box::new(move |info, device| {
             let (id, base) = { let i = lock(&info); (i.id.clone(), i.part_of.clone()) };
             if let Some(base) = base { let _ = adding.adjust(|s| Ok(state::inherit(s, &base, &id))); }
@@ -563,6 +573,7 @@ pub fn serve(root: PathBuf, port: u16, with_devices: bool) -> Res<()> {
         spawn(|| app().hue.run(&app().engine, &app().live));
         spawn(|| app().hue.run_fast(&app().engine, &app().live, crate::stream::PORT, save));
         spawn(|| app().fan.run());
+        spawn(|| app().cool.run());
         spawn(again::run);
         spawn(|| app().openrgb.run());
     }

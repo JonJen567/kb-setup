@@ -166,7 +166,7 @@ const Scene = (() => {
   /* ---- On the wall ---- */
 
   function airConditioner(x) {
-    const g = add('g', { transform: `translate(${x} 34)` });
+    const g = add('g', { class: 'beside', transform: `translate(${x} 34)` });
     add('rect', { y: 10, width: 244, height: 72, rx: 16, fill: '#000', opacity: 0.35, filter: 'url(#soft)' }, g);
     for (let back = 9; back > 0; back--) add('rect', { x: back, y: -back * 0.8, width: 244, height: 72, rx: 16, fill: 'url(#above)' }, g);   // its top, and the end towards the middle
     add('rect', { width: 244, height: 72, rx: 16, fill: 'url(#shell)' }, g);
@@ -180,25 +180,27 @@ const Scene = (() => {
     for (let i = 0; i < 6; i++) add('path', { d, fill, transform: `translate(${x} ${y}) scale(${r / 100}) translate(-100 -100) rotate(${i * 60} 100 100)` }, parent);
   }
   function vent(x, y) {
-    add('circle', { cx: x, cy: y + 8, r: 50, fill: '#000', opacity: 0.35, filter: 'url(#soft)' });
-    add('circle', { cx: x + (x < DESK.middle ? 6 : -6), cy: y - 4, r: 49, fill: '#8d8f99' });   // its side, towards the wall
-    add('circle', { cx: x, cy: y, r: 50, fill: 'url(#shell)' });
-    add('circle', { cx: x, cy: y, r: 40, fill: '#1a1b20' });
-    blades(svg, x, y, 38, 'url(#blade)');
-    add('circle', { cx: x, cy: y, r: 39, fill: 'none', stroke: '#000', 'stroke-opacity': 0.4, 'stroke-width': 4 });
-    add('circle', { cx: x, cy: y, r: 8, fill: 'url(#shell)' });
+    const g = add('g', { class: 'beside' });
+    add('circle', { cx: x, cy: y + 8, r: 50, fill: '#000', opacity: 0.35, filter: 'url(#soft)' }, g);
+    add('circle', { cx: x + (x < DESK.middle ? 6 : -6), cy: y - 4, r: 49, fill: '#8d8f99' }, g);   // its side, towards the wall
+    add('circle', { cx: x, cy: y, r: 50, fill: 'url(#shell)' }, g);
+    add('circle', { cx: x, cy: y, r: 40, fill: '#1a1b20' }, g);
+    blades(g, x, y, 38, 'url(#blade)');
+    add('circle', { cx: x, cy: y, r: 39, fill: 'none', stroke: '#000', 'stroke-opacity': 0.4, 'stroke-width': 4 }, g);
+    add('circle', { cx: x, cy: y, r: 8, fill: 'url(#shell)' }, g);
   }
   function standingFan(x) {
+    const g = add('g', { class: 'beside' });
     const y = 206;
-    add('ellipse', { cx: x + 3, cy: 428, rx: 44, ry: 22, fill: '#000', opacity: 0.5, filter: 'url(#contact)' });
-    add('ellipse', { cx: x, cy: 424, rx: 42, ry: 20, fill: '#1c1d22' });
-    add('ellipse', { cx: x, cy: 420, rx: 42, ry: 20, fill: '#3a3c45' });
-    add('rect', { x: x - 4, y, width: 8, height: 216, fill: 'url(#capsule)' });
-    add('circle', { cx: x + 6, cy: y - 4, r: 50, fill: '#111216', stroke: '#3c3e47', 'stroke-width': 4 });   // the back of the cage
-    add('circle', { cx: x, cy: y, r: 52, fill: '#1a1b20', stroke: '#6a6d79', 'stroke-width': 4 });
-    blades(svg, x, y, 44, 'url(#blade)');
-    for (const r of [20, 36]) add('circle', { cx: x, cy: y, r, fill: 'none', stroke: '#8a8d99', 'stroke-opacity': 0.45, 'stroke-width': 1.5 });
-    add('circle', { cx: x, cy: y, r: 9, fill: 'url(#shell)' });
+    add('ellipse', { cx: x + 3, cy: 428, rx: 44, ry: 22, fill: '#000', opacity: 0.5, filter: 'url(#contact)' }, g);
+    add('ellipse', { cx: x, cy: 424, rx: 42, ry: 20, fill: '#1c1d22' }, g);
+    add('ellipse', { cx: x, cy: 420, rx: 42, ry: 20, fill: '#3a3c45' }, g);
+    add('rect', { x: x - 4, y, width: 8, height: 216, fill: 'url(#capsule)' }, g);
+    add('circle', { cx: x + 6, cy: y - 4, r: 50, fill: '#111216', stroke: '#3c3e47', 'stroke-width': 4 }, g);   // the back of the cage
+    add('circle', { cx: x, cy: y, r: 52, fill: '#1a1b20', stroke: '#6a6d79', 'stroke-width': 4 }, g);
+    blades(g, x, y, 44, 'url(#blade)');
+    for (const r of [20, 36]) add('circle', { cx: x, cy: y, r, fill: 'none', stroke: '#8a8d99', 'stroke-opacity': 0.45, 'stroke-width': 1.5 }, g);
+    add('circle', { cx: x, cy: y, r: 9, fill: 'url(#shell)' }, g);
   }
   // Panels on the wall, from left to right as they hang: each column of the honeycomb takes the next ones.
   function wallPanels(count, x0, y0, small) {

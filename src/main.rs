@@ -10,6 +10,7 @@ mod air;
 mod app;
 mod backup;
 mod color;
+mod cool;
 mod devfile;
 mod devices;
 mod dtls;
